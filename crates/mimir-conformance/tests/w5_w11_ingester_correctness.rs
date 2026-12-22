@@ -651,27 +651,16 @@ activity_tracker:
                 .await
                 .unwrap();
 
-            // Hold 1 slow strong-consistency read while firing 8 concurrent reads to overflow queue (cap 1).
-            let mut slow = IngesterClient::new(ch.clone());
-            let slow_h = tokio::spawn(async move {
-                let mut req = with_org(Some("t1"), ingesterpb::LabelNamesRequest::default());
-                req.metadata_mut().insert(
-                    "__consistency_level__",
-                    MetadataValue::from_static("strong"),
-                );
-                req.metadata_mut().insert(
-                    "__consistency_offsets__",
-                    MetadataValue::from_static("v1=0:999999"),
-                );
-                let _ = slow.label_names(req).await;
-            });
-            tokio::time::sleep(Duration::from_millis(50)).await;
-
+            // Go rejects an over-limit read either in RPCCallStarting (CanAcquirePermit, before the
+            // interceptors, so no request duration is recorded) or in RPCCallProcessing
+            // (AcquirePermit, recorded with status Unavailable), depending on how the burst
+            // interleaves. Repeat the burst until a processing-stage rejection has been recorded.
             let mut rejects = BTreeSet::new();
-            let mut futs = Vec::new();
-            for _ in 0..8 {
-                let mut cl = IngesterClient::new(ch.clone());
-                futs.push(tokio::spawn(async move {
+            let mut rl_dur_unavail = 0.0;
+            for _burst in 0..5 {
+                // Hold 1 slow strong-consistency read while firing 8 concurrent reads to overflow queue (cap 1).
+                let mut slow = IngesterClient::new(ch.clone());
+                let slow_h = tokio::spawn(async move {
                     let mut req = with_org(Some("t1"), ingesterpb::LabelNamesRequest::default());
                     req.metadata_mut().insert(
                         "__consistency_level__",
@@ -681,34 +670,64 @@ activity_tracker:
                         "__consistency_offsets__",
                         MetadataValue::from_static("v1=0:999999"),
                     );
-                    cl.label_names(req).await
-                }));
-            }
-            for f in futs {
-                if let Err(st) = f.await.unwrap() {
-                    if st.message().contains("limit exceeded") {
-                        rejects.insert(format!(
-                            "{:?}|{}|details={}",
-                            st.code(),
-                            st.message(),
-                            !st.details().is_empty()
-                        ));
+                    let _ = slow.label_names(req).await;
+                });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                let mut futs = Vec::new();
+                for _ in 0..8 {
+                    let mut cl = IngesterClient::new(ch.clone());
+                    futs.push(tokio::spawn(async move {
+                        let mut req =
+                            with_org(Some("t1"), ingesterpb::LabelNamesRequest::default());
+                        req.metadata_mut().insert(
+                            "__consistency_level__",
+                            MetadataValue::from_static("strong"),
+                        );
+                        req.metadata_mut().insert(
+                            "__consistency_offsets__",
+                            MetadataValue::from_static("v1=0:999999"),
+                        );
+                        cl.label_names(req).await
+                    }));
+                }
+                for f in futs {
+                    if let Err(st) = f.await.unwrap() {
+                        if st.message().contains("limit exceeded") {
+                            rejects.insert(format!(
+                                "{:?}|{}|details={}",
+                                st.code(),
+                                st.message(),
+                                !st.details().is_empty()
+                            ));
+                        }
                     }
                 }
+                let _ = slow_h.await;
+
+                // The observation can land just after the client saw the status.
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let (_, _, rl_metrics) =
+                        http_req(&http, reqwest::Method::GET, hp, "/metrics").await;
+                    rl_dur_unavail = metric_value(
+                        &rl_metrics,
+                        "cortex_request_duration_seconds_count",
+                        &[
+                            ("method", "gRPC"),
+                            ("route", "/cortex.Ingester/LabelNames"),
+                            ("status_code", "Unavailable"),
+                        ],
+                    )
+                    .unwrap_or(0.0);
+                    if rl_dur_unavail > 0.0 {
+                        break;
+                    }
+                }
+                if rl_dur_unavail > 0.0 {
+                    break;
+                }
             }
-            let _ = slow_h.await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let (_, _, rl_metrics) = http_req(&http, reqwest::Method::GET, hp, "/metrics").await;
-            let rl_dur_unavail = metric_value(
-                &rl_metrics,
-                "cortex_request_duration_seconds_count",
-                &[
-                    ("method", "gRPC"),
-                    ("route", "/cortex.Ingester/LabelNames"),
-                    ("status_code", "Unavailable"),
-                ],
-            )
-            .unwrap_or(0.0);
             rl_outcomes.push((which, push_disabled_starting, rejects, rl_dur_unavail));
         }
         if let (Some(gp), Some(rp)) = (&rl_outcomes[0].1, &rl_outcomes[1].1) {
