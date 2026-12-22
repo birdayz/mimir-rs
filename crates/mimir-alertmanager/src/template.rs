@@ -6373,6 +6373,18 @@ mod tests {
 
     #[test]
     fn template_parser_bounds_deep_nesting_without_stack_overflow() {
+        // Rendering a template at MAX_PARSE_DEPTH needs about 2 MiB of stack in unoptimized test
+        // builds (under 256 KiB in release), right at libtest's 2 MiB default thread stack, so
+        // run it on a thread with an explicit stack.
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(deep_nesting_bounds_body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn deep_nesting_bounds_body() {
         let template = Template::new("test").unwrap();
         let data = test_data(&template);
 

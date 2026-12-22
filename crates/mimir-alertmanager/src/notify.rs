@@ -36,8 +36,15 @@ pub enum ReceiverClient {
 }
 
 impl Default for ReceiverClient {
+    /// Like Go's default `http_config`: no proxy unless `proxy_from_environment`. A plain
+    /// `reqwest::Client::new()` would pick up HTTP(S)_PROXY from the environment.
     fn default() -> Self {
-        Self::Direct(Client::new())
+        Self::Direct(
+            Client::builder()
+                .no_proxy()
+                .build()
+                .expect("build default receiver HTTP client"),
+        )
     }
 }
 
@@ -3578,9 +3585,11 @@ impl Notifier for Jira {
 /// SNS HTTP query-protocol publisher with AWS Signature Version 4 signing.
 /// Credential discovery (ECS, IMDS, STS) carries the workload's own tokens, so
 /// it never goes through a receiver's tenant-controlled proxy or TLS settings.
+/// Unlike the receiver clients, it keeps honouring HTTP(S)_PROXY from the environment, the only
+/// way to reach STS, ECS or IMDS through an egress proxy here.
 fn credentials_client() -> &'static ReceiverClient {
     static CLIENT: std::sync::OnceLock<ReceiverClient> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(ReceiverClient::default)
+    CLIENT.get_or_init(|| ReceiverClient::Direct(Client::new()))
 }
 
 pub struct Sns {
@@ -7385,7 +7394,7 @@ mod tests {
         let (proxy_addr, proxy_seen) = spawn_http_mock(false, |_| http_ok()).await;
         let (target_addr, target_seen) = spawn_http_mock(false, |_| http_ok()).await;
         let proxy_url = format!("http://{proxy_addr}");
-        let (ignoring, using) = with_env(
+        let (ignoring, using, default) = with_env(
             &[
                 ("HTTP_PROXY", proxy_url.as_str()),
                 ("http_proxy", proxy_url.as_str()),
@@ -7400,12 +7409,23 @@ mod tests {
                 (
                     ReceiverClient::from_http_config(None, None).unwrap(),
                     ReceiverClient::from_http_config(Some(&using_cfg), None).unwrap(),
+                    ReceiverClient::new(),
                 )
             },
         );
         let url = format!("http://{target_addr}/");
         ignoring.post(&url).await.unwrap().send().await.unwrap();
         assert_eq!(target_seen.lock().unwrap().len(), 1);
+        assert!(proxy_seen.lock().unwrap().is_empty());
+
+        // The default client (notifiers built with `X::new`) must not read the environment
+        // proxy either; a plain reqwest::Client::new() would send this to the proxy mock.
+        let _ = default
+            .post("http://target.invalid:9/")
+            .await
+            .unwrap()
+            .send()
+            .await;
         assert!(proxy_seen.lock().unwrap().is_empty());
 
         using.post(&url).await.unwrap().send().await.unwrap();
