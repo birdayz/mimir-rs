@@ -5833,13 +5833,15 @@ distributor:
         let handler_d = Arc::clone(&distributor);
         let handler = tokio::spawn(async move { handle_influx(handler_d, req).await });
 
-        for _ in 0..1000 {
-            if shared.handler_claimed_for_test() {
-                break;
+        // The handler runs on another worker thread; bound the wait by time,
+        // not by a yield count, so a loaded CI runner cannot starve it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !shared.handler_claimed_for_test() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::task::yield_now().await;
-        }
-        assert!(shared.handler_claimed_for_test());
+        })
+        .await
+        .expect("handler did not claim inflight cleanup within 5s");
 
         // Simulate the gRPC method limiter finishing while the handler is
         // still waiting on the body. The handler owns cleanup, so counters
