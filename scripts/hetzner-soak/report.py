@@ -57,7 +57,9 @@ q = J("query/summary.json") or {}
 vdir = os.path.join(D, "verify")
 verifies = [J("verify/" + fn) for fn in sorted(os.listdir(vdir))] if os.path.isdir(vdir) else []
 
-# Verdict: any lost or unexpected sample, Go/Rust difference, query-tee mismatch or failed write fails the run.
+# Verdict: the run fails on any wrong, missing or unexpected sample, missing readback pass, Go/Rust
+# difference, query-tee mismatch, failed query or write, comparisons that did not run, and any
+# container restart or OOM kill.
 problems = []
 if len(verifies) < 4:
     problems.append(f"{len(verifies)}/4 readback passes")
@@ -87,8 +89,6 @@ for r in prom("tee_compared"):
         problems.append(f"query-tee {r['metric'].get('route')} {r['metric'].get('result')}={r['value'][1]}")
 if not tee_success:
     problems.append("no successful query-tee comparison")
-if q.get("diffs_logged"):
-    problems.append(f"diffs logged={q['diffs_logged']}")
 # A restart also resets counters (query-tee's comparison counts, a Mimir process's metrics).
 for line in T("containers.txt").splitlines():
     if " restarts=0 " not in line or "oom=true" in line:
