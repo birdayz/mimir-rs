@@ -25,6 +25,7 @@ mod db_upstream_tests;
 pub mod encoding;
 pub mod exemplar;
 pub mod go_regexp_syntax;
+mod go_unicode_17;
 pub mod head;
 pub mod head_chunks;
 pub mod index;

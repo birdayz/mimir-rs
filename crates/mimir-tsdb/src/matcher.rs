@@ -4,15 +4,12 @@
 //! and github.com/prometheus/prometheus/model/labels/regexp.go.
 
 use std::fmt;
+use std::sync::Arc;
 
-use hashbrown::HashSet;
-use regex::{Regex, RegexBuilder};
-use regex_syntax::hir::{Class, Hir, HirKind, Look};
-use regex_syntax::ParserBuilder;
+use regex::Regex;
 use thiserror::Error;
 
-const MAX_SET_MATCHES: usize = 256;
-const MIN_EQUAL_MULTI_STRING_MATCHER_MAP_THRESHOLD: usize = 16;
+use crate::labels::prom_regexp;
 
 #[derive(Debug, Error)]
 pub enum MatcherError {
@@ -181,592 +178,52 @@ fn should_quote_name(name: &str) -> bool {
     false
 }
 
-/// Fast-path optimized regex matcher matching Prometheus `\A(?s:...)\z` semantics.
+/// Regex matcher of a [`LabelMatcher`]: a cached [`prom_regexp::FastRegexMatcher`] with its own
+/// copy of the compiled regex.
 #[derive(Clone, Debug)]
 pub struct FastRegexMatcher {
-    pattern: String,
-    strategy: Strategy,
-    set_matches: Option<Vec<String>>,
-    prefix: String,
-    suffix: String,
-    contains: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-enum Strategy {
-    EmptyString,
-    True,
-    AnyNonEmpty,
-    AnyWithoutNewline,
-    AnyNonEmptyWithoutNewline,
-    Equal(String),
-    MultiSlice {
-        values: Vec<String>,
-        lengths_mask: u64,
-    },
-    MultiSet {
-        values: HashSet<String>,
-        lengths_mask: u64,
-    },
-    PrefixExact {
-        prefix: String,
-        rest: Box<Strategy>,
-    },
-    SuffixExact {
-        rest: Box<Strategy>,
-        suffix: String,
-    },
-    Contains {
-        substrs: Vec<String>,
-    },
-    Regex(Regex),
-}
-
-impl Strategy {
-    fn is_match(&self, s: &str) -> bool {
-        match self {
-            Self::EmptyString => s.is_empty(),
-            Self::True => true,
-            Self::AnyNonEmpty => !s.is_empty(),
-            Self::AnyWithoutNewline => !s.as_bytes().contains(&b'\n'),
-            Self::AnyNonEmptyWithoutNewline => !s.is_empty() && !s.as_bytes().contains(&b'\n'),
-            Self::Equal(v) => s == v,
-            Self::MultiSlice {
-                values,
-                lengths_mask,
-            } => (lengths_mask & length_mask(s)) != 0 && values.iter().any(|v| v == s),
-            Self::MultiSet {
-                values,
-                lengths_mask,
-            } => (lengths_mask & length_mask(s)) != 0 && values.contains(s),
-            Self::PrefixExact { prefix, rest } => s
-                .strip_prefix(prefix.as_str())
-                .is_some_and(|tail| rest.is_match(tail)),
-            Self::SuffixExact { rest, suffix } => s
-                .strip_suffix(suffix.as_str())
-                .is_some_and(|head| rest.is_match(head)),
-            Self::Contains { substrs } => substrs.iter().any(|sub| s.contains(sub.as_str())),
-            Self::Regex(re) => re.is_match(s),
-        }
-    }
-}
-
-#[inline]
-fn length_mask(s: &str) -> u64 {
-    1u64 << s.len().min(63)
-}
-
-#[inline]
-fn is_go_literal(s: &str) -> bool {
-    !s.bytes().any(|b| {
-        matches!(
-            b,
-            b'\\'
-                | b'+'
-                | b'.'
-                | b'*'
-                | b'?'
-                | b'('
-                | b')'
-                | b'|'
-                | b'['
-                | b']'
-                | b'{'
-                | b'}'
-                | b'^'
-                | b'$'
-        )
-    })
+    shared: Arc<prom_regexp::FastRegexMatcher>,
+    re: Option<Regex>,
 }
 
 impl FastRegexMatcher {
-    /// Compiles and optimizes `pattern` with Prometheus anchored `\A(?s:<pattern>)\z` semantics.
+    /// Compiles and optimizes `pattern` with Prometheus anchored `^(?s:<pattern>)$` semantics.
     pub fn new(pattern: &str) -> Result<Self, MatcherError> {
-        if pattern.is_empty() {
-            return Ok(Self {
-                pattern: String::new(),
-                strategy: Strategy::EmptyString,
-                set_matches: None,
-                prefix: String::new(),
-                suffix: String::new(),
-                contains: Vec::new(),
-            });
-        }
-
-        // Fast path: alternating literals `a|b|c` or single literal `foo`
-        if let Some((strategy, set_matches)) = optimize_alternating_literals(pattern) {
-            return Ok(Self {
-                pattern: pattern.to_string(),
-                strategy,
-                set_matches,
-                prefix: String::new(),
-                suffix: String::new(),
-                contains: Vec::new(),
-            });
-        }
-
-        // Go `syntax.Parse(v, syntax.Perl|syntax.DotNL)`: validate with Go's exact error text
-        // and translate Go RE2 dialect constructs into equivalent Rust `regex` syntax.
-        let translated = crate::go_regexp_syntax::translate_to_rust(pattern)?;
-
-        // Parse translated pattern with DotNL (matching Go `syntax.Perl | syntax.DotNL`).
-        let hir = ParserBuilder::new()
-            .dot_matches_new_line(true)
-            .nest_limit(1000)
-            .build()
-            .parse(&translated.pattern)
-            .map_err(|e| MatcherError::InvalidRegex {
-                pattern: pattern.to_string(),
-                reason: e.to_string(),
-            })?;
-
-        // Go `regexp.go:126` only populates `set_matches` when case-sensitive.
-        let set_matches = if translated.has_case_insensitive {
-            None
-        } else {
-            find_set_matches(&hir)
-        };
-        let (prefix, suffix, contains) = if translated.has_case_insensitive {
-            (String::new(), String::new(), Vec::new())
-        } else {
-            extract_concat_hints(&hir)
-        };
-
-        let fast_strategy = if let Some(ref matches) = set_matches {
-            if matches.len() == 1 {
-                Some(Strategy::Equal(matches[0].clone()))
-            } else {
-                Some(build_multi_strategy(matches.clone()))
-            }
-        } else if !translated.has_case_insensitive {
-            strategy_from_hir(&hir)
-        } else {
-            None
-        };
-
-        let strategy = match fast_strategy {
-            Some(s) => s,
-            None => {
-                let anchored = format!(r"\A(?s:{})\z", translated.pattern);
-                let re = RegexBuilder::new(&anchored)
-                    .nest_limit(1000)
-                    .size_limit(128 << 20)
-                    .build()
-                    .map_err(|e| MatcherError::InvalidRegex {
-                        pattern: pattern.to_string(),
-                        reason: e.to_string(),
-                    })?;
-                Strategy::Regex(re)
-            }
-        };
-
-        // If `strategy` fell back to `Regex`, we can still use `prefix`/`suffix`/`contains`
-        // as pre-filters in `is_match`.
+        let shared = prom_regexp::FastRegexMatcher::cached(pattern)?;
         Ok(Self {
-            pattern: pattern.to_string(),
-            strategy,
-            set_matches,
-            prefix,
-            suffix,
-            contains,
+            re: shared.clone_regex(),
+            shared,
         })
     }
 
     #[inline]
     pub fn is_match(&self, s: &str) -> bool {
-        if matches!(self.strategy, Strategy::Regex(_)) {
-            if !self.prefix.is_empty() && !s.starts_with(&self.prefix) {
-                return false;
-            }
-            if !self.suffix.is_empty() && !s.ends_with(&self.suffix) {
-                return false;
-            }
-            if !self.contains.is_empty() && !contains_in_order(s, &self.contains) {
-                return false;
-            }
-        }
-        self.strategy.is_match(s)
+        self.shared.is_match_with(self.re.as_ref(), s)
     }
 
     #[inline]
     pub fn regex_string(&self) -> &str {
-        &self.pattern
+        self.shared.get_regex_string()
     }
 
     #[inline]
     pub fn set_matches(&self) -> Option<&[String]> {
-        self.set_matches.as_deref()
+        self.shared.set_matches.as_deref()
     }
 
+    /// Literal prefix of every matching value, or `""` if there is none or it is case-insensitive.
     #[inline]
     pub fn prefix(&self) -> &str {
-        &self.prefix
+        if self.shared.case_insensitive_prefix {
+            ""
+        } else {
+            &self.shared.prefix
+        }
     }
 
     #[inline]
     pub fn is_optimized(&self) -> bool {
-        !matches!(self.strategy, Strategy::Regex(_))
-            || !self.prefix.is_empty()
-            || !self.suffix.is_empty()
-            || !self.contains.is_empty()
-            || self.set_matches.is_some()
-    }
-}
-
-fn contains_in_order(s: &str, needles: &[String]) -> bool {
-    let mut offset = 0;
-    for needle in needles {
-        match s[offset..].find(needle.as_str()) {
-            Some(pos) => offset += pos + needle.len(),
-            None => return false,
-        }
-    }
-    true
-}
-
-fn optimize_alternating_literals(pattern: &str) -> Option<(Strategy, Option<Vec<String>>)> {
-    if !pattern.contains('|') {
-        if is_go_literal(pattern) {
-            let owned = pattern.to_string();
-            return Some((Strategy::Equal(owned.clone()), Some(vec![owned])));
-        }
-        return None;
-    }
-
-    let mut seen = HashSet::new();
-    let mut values = Vec::new();
-    for part in pattern.split('|') {
-        if !is_go_literal(part) {
-            return None;
-        }
-        if seen.insert(part) {
-            values.push(part.to_string());
-        }
-    }
-    let set = if values.len() < MAX_SET_MATCHES {
-        Some(values.clone())
-    } else {
-        None
-    };
-    if values.len() == 1 {
-        return Some((Strategy::Equal(values[0].clone()), set));
-    }
-    Some((build_multi_strategy(values), set))
-}
-
-fn build_multi_strategy(values: Vec<String>) -> Strategy {
-    let mut lengths_mask = 0u64;
-    for v in &values {
-        lengths_mask |= length_mask(v);
-    }
-    if values.len() < MIN_EQUAL_MULTI_STRING_MATCHER_MAP_THRESHOLD {
-        Strategy::MultiSlice {
-            values,
-            lengths_mask,
-        }
-    } else {
-        let set: HashSet<String> = values.into_iter().collect();
-        Strategy::MultiSet {
-            values: set,
-            lengths_mask,
-        }
-    }
-}
-
-fn strip_capture(mut hir: &Hir) -> &Hir {
-    while let HirKind::Capture(cap) = hir.kind() {
-        hir = &cap.sub;
-    }
-    hir
-}
-
-fn strip_outer_anchors(subs: &[Hir]) -> &[Hir] {
-    let mut s = subs;
-    if let Some(first) = s.first() {
-        if matches!(strip_capture(first).kind(), HirKind::Look(Look::Start)) {
-            s = &s[1..];
-        }
-    }
-    if let Some(last) = s.last() {
-        if matches!(strip_capture(last).kind(), HirKind::Look(Look::End)) {
-            s = &s[..s.len() - 1];
-        }
-    }
-    s
-}
-
-fn hir_literal_str(hir: &Hir) -> Option<String> {
-    match strip_capture(hir).kind() {
-        HirKind::Literal(lit) => std::str::from_utf8(&lit.0).ok().map(str::to_string),
-        _ => None,
-    }
-}
-
-fn extract_concat_hints(hir: &Hir) -> (String, String, Vec<String>) {
-    let hir = strip_capture(hir);
-    let HirKind::Concat(subs) = hir.kind() else {
-        return (String::new(), String::new(), Vec::new());
-    };
-    let subs = strip_outer_anchors(subs);
-    if subs.is_empty() {
-        return (String::new(), String::new(), Vec::new());
-    }
-    let prefix = hir_literal_str(&subs[0]).unwrap_or_default();
-    let suffix = if subs.len() > 1 {
-        hir_literal_str(&subs[subs.len() - 1]).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut contains = Vec::new();
-    if subs.len() > 2 {
-        for mid in &subs[1..subs.len() - 1] {
-            if let Some(lit) = hir_literal_str(mid) {
-                contains.push(lit);
-            }
-        }
-    }
-    (prefix, suffix, contains)
-}
-
-fn find_set_matches(hir: &Hir) -> Option<Vec<String>> {
-    let hir = strip_capture(hir);
-    if matches!(hir.kind(), HirKind::Empty) {
-        return None;
-    }
-    match hir.kind() {
-        HirKind::Concat(subs) => {
-            let subs = strip_outer_anchors(subs);
-            if subs.is_empty() {
-                return None;
-            }
-            let mut acc = vec![String::new()];
-            for sub in subs {
-                let parts = find_set_matches_inner(sub)?;
-                if acc.len().saturating_mul(parts.len()) > MAX_SET_MATCHES {
-                    return None;
-                }
-                let mut next = Vec::with_capacity(acc.len() * parts.len());
-                for base in &acc {
-                    for part in &parts {
-                        let mut s = String::with_capacity(base.len() + part.len());
-                        s.push_str(base);
-                        s.push_str(part);
-                        next.push(s);
-                    }
-                }
-                acc = next;
-            }
-            Some(acc)
-        }
-        HirKind::Alternation(_) => find_set_matches_inner(hir),
-        _ => find_set_matches_inner(hir),
-    }
-}
-
-fn find_set_matches_inner(hir: &Hir) -> Option<Vec<String>> {
-    let hir = strip_capture(hir);
-    match hir.kind() {
-        HirKind::Empty => Some(vec![String::new()]),
-        HirKind::Literal(lit) => {
-            let s = std::str::from_utf8(&lit.0).ok()?.to_string();
-            Some(vec![s])
-        }
-        HirKind::Class(Class::Unicode(cls)) => {
-            let mut total = 0usize;
-            for r in cls.ranges() {
-                total += (r.end() as u32 - r.start() as u32 + 1) as usize;
-                if total > MAX_SET_MATCHES {
-                    return None;
-                }
-            }
-            let mut out = Vec::with_capacity(total);
-            for r in cls.ranges() {
-                for ch in r.start()..=r.end() {
-                    out.push(ch.to_string());
-                }
-            }
-            Some(out)
-        }
-        HirKind::Alternation(subs) => {
-            let mut out = Vec::new();
-            for sub in subs {
-                let parts = find_set_matches_inner(sub)?;
-                if out.len() + parts.len() > MAX_SET_MATCHES {
-                    return None;
-                }
-                out.extend(parts);
-            }
-            Some(out)
-        }
-        HirKind::Concat(subs) => {
-            let mut acc = vec![String::new()];
-            for sub in subs {
-                let parts = find_set_matches_inner(sub)?;
-                if acc.len().saturating_mul(parts.len()) > MAX_SET_MATCHES {
-                    return None;
-                }
-                let mut next = Vec::with_capacity(acc.len() * parts.len());
-                for base in &acc {
-                    for part in &parts {
-                        let mut s = String::with_capacity(base.len() + part.len());
-                        s.push_str(base);
-                        s.push_str(part);
-                        next.push(s);
-                    }
-                }
-                acc = next;
-            }
-            Some(acc)
-        }
-        _ => None,
-    }
-}
-
-fn is_any_char_with_nl(hir: &Hir) -> Option<bool> {
-    let HirKind::Class(Class::Unicode(cls)) = strip_capture(hir).kind() else {
-        return None;
-    };
-    let ranges = cls.ranges();
-    if ranges.len() == 1 && ranges[0].start() == '\0' && ranges[0].end() == char::MAX {
-        return Some(true);
-    }
-    if ranges.len() == 2
-        && ranges[0].start() == '\0'
-        && ranges[0].end() == '\u{9}'
-        && ranges[1].start() == '\u{b}'
-        && ranges[1].end() == char::MAX
-    {
-        return Some(false);
-    }
-    None
-}
-
-fn strip_outer_anchors_directional(mut subs: &[Hir], at_start: bool, at_end: bool) -> &[Hir] {
-    if at_start {
-        if let Some(first) = subs.first() {
-            if matches!(strip_capture(first).kind(), HirKind::Look(Look::Start)) {
-                subs = &subs[1..];
-            }
-        }
-    }
-    if at_end {
-        if let Some(last) = subs.last() {
-            if matches!(strip_capture(last).kind(), HirKind::Look(Look::End)) {
-                subs = &subs[..subs.len() - 1];
-            }
-        }
-    }
-    subs
-}
-
-fn hir_concat_literal_str(hir: &Hir) -> Option<String> {
-    match strip_capture(hir).kind() {
-        HirKind::Empty => Some(String::new()),
-        HirKind::Literal(lit) => std::str::from_utf8(&lit.0).ok().map(str::to_string),
-        HirKind::Concat(parts) => {
-            let mut out = String::new();
-            for p in parts {
-                out.push_str(&hir_concat_literal_str(p)?);
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn strategy_from_hir(hir: &Hir) -> Option<Strategy> {
-    strategy_from_hir_inner(hir, true, true)
-}
-
-fn strategy_from_hir_inner(hir: &Hir, at_start: bool, at_end: bool) -> Option<Strategy> {
-    let hir = strip_capture(hir);
-    match hir.kind() {
-        HirKind::Empty => Some(Strategy::EmptyString),
-        HirKind::Literal(lit) => {
-            let s = std::str::from_utf8(&lit.0).ok()?.to_string();
-            Some(Strategy::Equal(s))
-        }
-        HirKind::Alternation(subs) => {
-            let mut seen = HashSet::with_capacity(subs.len());
-            let mut values = Vec::with_capacity(subs.len());
-            for sub in subs {
-                let lit = hir_concat_literal_str(sub)?;
-                if seen.insert(lit.clone()) {
-                    values.push(lit);
-                }
-            }
-            match values.len() {
-                0 => None,
-                1 => values.into_iter().next().map(Strategy::Equal),
-                _ => Some(build_multi_strategy(values)),
-            }
-        }
-        HirKind::Repetition(rep) => {
-            let match_nl = is_any_char_with_nl(&rep.sub)?;
-            match (rep.min, rep.max) {
-                (0, None) => Some(if match_nl {
-                    Strategy::True
-                } else {
-                    Strategy::AnyWithoutNewline
-                }),
-                (1, None) => Some(if match_nl {
-                    Strategy::AnyNonEmpty
-                } else {
-                    Strategy::AnyNonEmptyWithoutNewline
-                }),
-                _ => None,
-            }
-        }
-        HirKind::Concat(subs) => {
-            let subs = strip_outer_anchors_directional(subs, at_start, at_end);
-            if subs.is_empty() {
-                return Some(Strategy::EmptyString);
-            }
-            if subs.len() == 1 {
-                return strategy_from_hir_inner(&subs[0], at_start, at_end);
-            }
-            if subs.len() == 2 {
-                if let Some(prefix) = hir_literal_str(&subs[0]) {
-                    if let Some(rest) = strategy_from_hir_inner(&subs[1], false, at_end) {
-                        return Some(Strategy::PrefixExact {
-                            prefix,
-                            rest: Box::new(rest),
-                        });
-                    }
-                }
-                if let Some(suffix) = hir_literal_str(&subs[1]) {
-                    if let Some(rest) = strategy_from_hir_inner(&subs[0], at_start, false) {
-                        return Some(Strategy::SuffixExact {
-                            rest: Box::new(rest),
-                            suffix,
-                        });
-                    }
-                }
-            }
-            if subs.len() == 3
-                && matches!(
-                    strategy_from_hir_inner(&subs[0], at_start, false),
-                    Some(Strategy::True)
-                )
-                && matches!(
-                    strategy_from_hir_inner(&subs[2], false, at_end),
-                    Some(Strategy::True)
-                )
-            {
-                if let Some(mid) = hir_literal_str(&subs[1]) {
-                    return Some(Strategy::Contains { substrs: vec![mid] });
-                }
-                if let HirKind::Alternation(alts) = strip_capture(&subs[1]).kind() {
-                    let mut substrs = Vec::with_capacity(alts.len());
-                    for a in alts {
-                        substrs.push(hir_literal_str(a)?);
-                    }
-                    return Some(Strategy::Contains { substrs });
-                }
-            }
-            None
-        }
-        _ => None,
+        self.shared.is_optimized()
     }
 }
 
@@ -838,6 +295,188 @@ mod tests {
 
         // Invalid syntax must fail even with wrapper
         assert!(LabelMatcher::new(MatchType::RegexMatch, "x", "foo)(bar").is_err());
+    }
+
+    #[test]
+    fn repetition_applies_to_the_last_item_like_go() {
+        for (pattern, yes, no) in [
+            (r".+\Q\E?", &["", "ab"][..], &[][..]),
+            (r"[ab]{2}\Q\E?", &["", "ab"], &["a"]),
+            (r"xa+\Q\E{2}", &["xaa", "xaaa"], &["xa", "xaxa"]),
+            (r"\Qa.b\E+\Q\E?", &["a.", "a.bb"], &["", "a"]),
+            (r"(?:ab)+\Q\E?c", &["c", "ababc"], &["ab", "bc"]),
+            ("ba(?i)*", &["b", "baa"], &["bA", ""]),
+            ("ba+(?i)?C", &["bc", "baaC"], &["Bc", "bA"]),
+        ] {
+            let m = LabelMatcher::new(MatchType::RegexMatch, "x", pattern).unwrap();
+            for s in yes {
+                assert!(m.matches(s), "{pattern} on {s:?}");
+            }
+            for s in no {
+                assert!(!m.matches(s), "{pattern} on {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_case_insensitive_alternations_use_simple_folding() {
+        let words = ["\u{3c3}x", "k1", "\u{e9}t", "s-"];
+        let values: Vec<String> = (0..20).map(|i| format!("{}{i}", words[i % 4])).collect();
+        let pattern = format!("(?i){}", values.join("|"));
+        let m = LabelMatcher::new(MatchType::RegexMatch, "x", pattern).unwrap();
+        for s in [
+            "\u{3c2}x0",
+            "\u{3a3}X0",
+            "\u{212a}11",
+            "\u{c9}T2",
+            "\u{17f}-3",
+        ] {
+            assert!(m.matches(s), "{s:?}");
+        }
+        assert!(!m.matches("\u{3c2}x1"));
+    }
+
+    #[test]
+    fn fast_paths_agree_with_the_plain_regex() {
+        let patterns = [
+            ".*ab.*",
+            ".*ab.+",
+            ".+ab.*",
+            ".+ab.+",
+            ".*ab.?",
+            ".?ab",
+            "ab.*",
+            "ab.+",
+            ".*ab",
+            ".*a.*b.*",
+            ".*a.+b.*",
+            "a.*b",
+            "a.*b.*c",
+            ".*(ab|bc).*",
+            ".*(ab|bc)",
+            "(ab|bc).+",
+            "(a|b)(c|d)?",
+            "a[bc]+",
+            ".+[0-9]",
+            "(ab|)",
+            "a|b.*|c",
+            "(?i)ab",
+            "(?i)ab.*",
+            "(?i).*ab",
+            "(?i).*ab.*",
+            "(?i)(ab|cd)",
+            "(?i:a)b.*",
+            "(?-s).*ab.*",
+            "(?-s).+",
+            "^ab$",
+            ".*\u{e9}.*",
+            "(?i)\u{e9}.*",
+            "(?i)k.*",
+            "aa|ab|ac|ad|ae|af|ag|ah|ai|aj|ak|al|am|an|ao|ap|aq",
+            "aa.*|ab.*|ac.*|ad.*|ae.*|af.*|ag.*|ah.*|ai.*|aj.*|ak.*|al.*|am.*|an.*|ao.*|ap.*",
+            "(?i)(aa|ab|ac|ad|ae|af|ag|ah|ai|aj|ak|al|am|an|ao|ap|aq)",
+        ];
+        let atoms = [
+            "", "a", "b", "c", "A", "B", "ab", "\n", "1", "\u{e9}", "\u{c9}", "\u{212a}",
+        ];
+        for p in patterns {
+            let translated = crate::go_regexp_syntax::translate_to_rust(p).unwrap();
+            let want = Regex::new(&format!(r"\A(?s:{})\z", translated.pattern)).unwrap();
+            let got = FastRegexMatcher::new(p).unwrap();
+            for x in atoms {
+                for y in atoms {
+                    for z in atoms {
+                        for w in atoms {
+                            let s = [x, y, z, w].concat();
+                            assert_eq!(got.is_match(&s), want.is_match(&s), "{p:?} on {s:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn random_patterns_agree_with_the_plain_regex() {
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+            fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+                xs[self.below(xs.len())]
+            }
+        }
+        fn pattern(rng: &mut Rng, depth: usize) -> String {
+            let mut out = String::new();
+            for _ in 0..1 + rng.below(4) {
+                let atom = match rng.below(if depth == 0 { 6 } else { 8 }) {
+                    0..=2 => rng
+                        .pick(&["a", "b", "ab", "B", "k", "\u{e9}", "-"])
+                        .to_string(),
+                    3 | 4 => rng.pick(&[".*", ".+", ".?", "."]).to_string(),
+                    5 => rng
+                        .pick(&[
+                            "[ab]", "[^a]", r"\d", r"\.", r"\Qa.\E", r"\Q\E", "^", "$", r"\b",
+                        ])
+                        .to_string(),
+                    _ => {
+                        let open = rng.pick(&["(", "(?:", "(?i:", "(?-s:"]);
+                        let alts: Vec<String> = (0..1 + rng.below(3))
+                            .map(|_| pattern(rng, depth - 1))
+                            .collect();
+                        format!("{open}{})", alts.join("|"))
+                    }
+                };
+                out.push_str(&atom);
+                if rng.below(6) == 0 {
+                    out.push_str(rng.pick(&["*", "+", "?", "{0}", "{2}", "{1,2}", "+?"]));
+                }
+            }
+            out
+        }
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut compiled = 0;
+        for _ in 0..6_000 {
+            let mut p = rng.pick(&["", "", "", "(?i)", "(?-s)"]).to_string();
+            p.push_str(&pattern(&mut rng, 2));
+            let Ok(translated) = crate::go_regexp_syntax::translate_to_rust(&p) else {
+                assert!(FastRegexMatcher::new(&p).is_err(), "{p:?} must be rejected");
+                continue;
+            };
+            let want = Regex::new(&format!(r"\A(?s:{})\z", translated.pattern)).unwrap();
+            let got = FastRegexMatcher::new(&p).unwrap();
+            compiled += 1;
+            for _ in 0..80 {
+                let s: String = (0..rng.below(6))
+                    .map(|_| {
+                        rng.pick(&[
+                            "a", "b", "A", "B", "ab", "a.", "k", "K", "\u{212a}", "\u{e9}",
+                            "\u{c9}", "-", "1", "\n",
+                        ])
+                    })
+                    .collect();
+                assert_eq!(got.is_match(&s), want.is_match(&s), "{p:?} on {s:?}");
+                if let Some(set) = got.set_matches() {
+                    assert_eq!(set.contains(&s), want.is_match(&s), "set of {p:?} on {s:?}");
+                }
+                if want.is_match(&s) {
+                    assert!(s.starts_with(got.prefix()), "prefix of {p:?} on {s:?}");
+                }
+            }
+        }
+        assert!(compiled > 3_000, "only {compiled} patterns compiled");
+    }
+
+    #[test]
+    fn case_insensitive_prefix_is_not_reported_as_literal_prefix() {
+        let m = LabelMatcher::new(MatchType::RegexMatch, "x", "(?i)foo.+[0-9]").unwrap();
+        assert!(m.matches("FOOa1"));
+        assert_eq!(m.prefix(), "");
     }
 
     #[test]
