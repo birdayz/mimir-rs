@@ -81,6 +81,33 @@ pub trait PostingsSource {
         pred: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Vec<u64>, PostingsError>;
 
+    /// Lazy counterparts of the methods above, matching Go `IndexPostingsReader`.
+    #[doc(hidden)]
+    fn iter_postings_for<'a>(
+        &'a self,
+        name: &str,
+        values: &[&str],
+    ) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
+        Ok(list_iter(self.postings_for(name, values)?))
+    }
+
+    #[doc(hidden)]
+    fn iter_postings_for_all_values<'a>(
+        &'a self,
+        name: &str,
+    ) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
+        Ok(list_iter(self.postings_for_all_values(name)?))
+    }
+
+    #[doc(hidden)]
+    fn iter_postings_for_label_matching<'a>(
+        &'a self,
+        name: &str,
+        pred: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
+        Ok(list_iter(self.postings_for_label_matching(name, pred)?))
+    }
+
     /// Optional fast-path evaluator for [`postings_for_matchers`] (used by [`MemPostingsView`]
     /// to intersect/subtract `&[u32]` posting slices directly without intermediate `Vec<u64>`
     /// allocations).
@@ -2155,8 +2182,7 @@ impl PostingsAcc {
                             })
                             .filter(|s| !s.is_empty())
                             .collect();
-                        let merged = merge_postings(&ov_lists);
-                        intersect_u64_in_place(&mut self.large, &merged);
+                        retain_by_union(&mut self.large, &ov_lists, true);
                     }
                 }
             }
@@ -2185,8 +2211,7 @@ impl PostingsAcc {
                             .filter(|(&(nid, _), ov)| nid == *name_id && !ov.is_empty())
                             .map(|(_, ov)| ov.as_slice())
                             .collect();
-                        let merged = merge_postings(&ov_lists);
-                        intersect_u64_in_place(&mut self.large, &merged);
+                        retain_by_union(&mut self.large, &ov_lists, true);
                     }
                 }
             }
@@ -2242,10 +2267,7 @@ impl PostingsAcc {
                         .filter_map(|vid| stripe.overflow.get(&(*name_id, *vid)).map(Vec::as_slice))
                         .filter(|s| !s.is_empty())
                         .collect();
-                    if !ov_lists.is_empty() {
-                        let merged = merge_postings(&ov_lists);
-                        without_u64_in_place(&mut self.large, &merged);
-                    }
+                    retain_by_union(&mut self.large, &ov_lists, false);
                 }
             }
             MemTerm::AllValuesForName { name_id, .. } => {
@@ -2270,10 +2292,7 @@ impl PostingsAcc {
                         .filter(|(&(nid, _), ov)| nid == *name_id && !ov.is_empty())
                         .map(|(_, ov)| ov.as_slice())
                         .collect();
-                    if !ov_lists.is_empty() {
-                        let merged = merge_postings(&ov_lists);
-                        without_u64_in_place(&mut self.large, &merged);
-                    }
+                    retain_by_union(&mut self.large, &ov_lists, false);
                 }
             }
         }
@@ -2294,8 +2313,7 @@ fn intersect_u32_union_in_place(acc: &mut Vec<u32>, lists: &[&[u32]]) {
     if acc.len().saturating_mul(lists.len()).saturating_mul(8) < total_len {
         acc.retain(|x| lists.iter().any(|s| s.binary_search(x).is_ok()));
     } else {
-        let merged = merge_postings_u32(lists);
-        intersect_u32_in_place(acc, &merged);
+        retain_by_union(acc, lists, true);
     }
 }
 
@@ -2312,8 +2330,7 @@ fn without_u32_union_in_place(acc: &mut Vec<u32>, lists: &[&[u32]]) {
     if acc.len().saturating_mul(lists.len()).saturating_mul(8) < total_len {
         acc.retain(|x| !lists.iter().any(|s| s.binary_search(x).is_ok()));
     } else {
-        let merged = merge_postings_u32(lists);
-        without_u32_in_place(acc, &merged);
+        retain_by_union(acc, lists, false);
     }
 }
 
@@ -3237,11 +3254,11 @@ fn postings_for_matchers_generic<S: PostingsSource + ?Sized>(
         }
     }
 
-    let mut its: Vec<Vec<u64>> = Vec::new();
-    let mut not_its: Vec<Vec<u64>> = Vec::new();
+    let mut its: Vec<Box<dyn PostingsIter + '_>> = Vec::new();
+    let mut not_its: Vec<Box<dyn PostingsIter + '_>> = Vec::new();
 
     if has_subtracting && !has_intersecting {
-        its.push(source.all_postings()?);
+        its.push(list_iter(source.all_postings()?));
     }
 
     // Evaluate intersecting matchers before subtracting matchers, matching Prometheus order.
@@ -3259,18 +3276,15 @@ fn postings_for_matchers_generic<S: PostingsSource + ?Sized>(
             return Ok(Vec::new());
         }
         if m.match_type == MatchType::RegexMatch && m.value == ".+" {
-            let p = source.postings_for_all_values(&m.name)?;
-            if p.is_empty() {
+            let p = source.iter_postings_for_all_values(&m.name)?;
+            if p.is_empty_sentinel() {
                 return Ok(Vec::new());
             }
             its.push(p);
             continue;
         }
         if m.match_type == MatchType::RegexNotMatch && m.value == ".+" {
-            let p = source.postings_for_all_values(&m.name)?;
-            if !p.is_empty() {
-                not_its.push(p);
-            }
+            not_its.push(source.iter_postings_for_all_values(&m.name)?);
             continue;
         }
 
@@ -3279,75 +3293,66 @@ fn postings_for_matchers_generic<S: PostingsSource + ?Sized>(
             let is_not = matches!(m.match_type, MatchType::NotEqual | MatchType::RegexNotMatch);
             if is_not && matches_empty {
                 let inv = m.inverse()?;
-                let p = postings_for_single_matcher(source, &inv)?;
-                if !p.is_empty() {
-                    not_its.push(p);
-                }
+                not_its.push(postings_for_single_matcher(source, &inv)?);
             } else if is_not && !matches_empty {
                 let inv = m.inverse()?;
                 let p = inverse_postings_for_single_matcher(source, &inv)?;
-                if p.is_empty() {
+                if p.is_empty_sentinel() {
                     return Ok(Vec::new());
                 }
                 its.push(p);
             } else {
                 let p = postings_for_single_matcher(source, m)?;
-                if p.is_empty() {
+                if p.is_empty_sentinel() {
                     return Ok(Vec::new());
                 }
                 its.push(p);
             }
         } else {
-            let p = inverse_postings_for_single_matcher(source, m)?;
-            if !p.is_empty() {
-                not_its.push(p);
-            }
+            not_its.push(inverse_postings_for_single_matcher(source, m)?);
         }
     }
 
-    let mut result = intersect_postings(its);
+    let mut it = intersect_iters(its);
     for drop in not_its {
-        if result.is_empty() {
-            break;
-        }
-        result = without_postings(&result, &drop);
+        it = without_iters(it, drop);
     }
-    Ok(result)
+    expand_postings(&mut *it)
 }
 
-fn postings_for_single_matcher<S: PostingsSource + ?Sized>(
-    source: &S,
+fn postings_for_single_matcher<'a, S: PostingsSource + ?Sized>(
+    source: &'a S,
     m: &LabelMatcher,
-) -> Result<Vec<u64>, PostingsError> {
+) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
     if m.match_type == MatchType::Equal {
-        return source.postings_for(&m.name, &[m.value.as_str()]);
+        return source.iter_postings_for(&m.name, &[m.value.as_str()]);
     }
     if m.match_type == MatchType::RegexMatch {
         if let Some(set) = m.set_matches() {
             let refs: Vec<&str> = set.iter().map(String::as_str).collect();
-            return source.postings_for(&m.name, &refs);
+            return source.iter_postings_for(&m.name, &refs);
         }
     }
-    source.postings_for_label_matching(&m.name, &mut |v| m.matches(v))
+    source.iter_postings_for_label_matching(&m.name, &mut |v| m.matches(v))
 }
 
-fn inverse_postings_for_single_matcher<S: PostingsSource + ?Sized>(
-    source: &S,
+fn inverse_postings_for_single_matcher<'a, S: PostingsSource + ?Sized>(
+    source: &'a S,
     m: &LabelMatcher,
-) -> Result<Vec<u64>, PostingsError> {
+) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
     if m.match_type == MatchType::RegexNotMatch {
         if let Some(set) = m.set_matches() {
             let refs: Vec<&str> = set.iter().map(String::as_str).collect();
-            return source.postings_for(&m.name, &refs);
+            return source.iter_postings_for(&m.name, &refs);
         }
     }
     if m.match_type == MatchType::NotEqual {
-        return source.postings_for(&m.name, &[m.value.as_str()]);
+        return source.iter_postings_for(&m.name, &[m.value.as_str()]);
     }
     if m.value.is_empty() && matches!(m.match_type, MatchType::RegexMatch | MatchType::Equal) {
-        return source.postings_for_all_values(&m.name);
+        return source.iter_postings_for_all_values(&m.name);
     }
-    source.postings_for_label_matching(&m.name, &mut |v| !m.matches(v))
+    source.iter_postings_for_label_matching(&m.name, &mut |v| !m.matches(v))
 }
 
 /// Label hints controlling limit and ordering of label value queries, matching `storage.LabelHints`.
@@ -3465,7 +3470,17 @@ pub trait PostingsIter {
     fn is_empty_sentinel(&self) -> bool {
         false
     }
-    fn as_any(&self) -> &dyn Any;
+    fn as_any(&self) -> &dyn Any {
+        &()
+    }
+}
+
+fn list_iter<'a>(list: Vec<u64>) -> Box<dyn PostingsIter + 'a> {
+    if list.is_empty() {
+        Box::new(EmptyPostingsIter)
+    } else {
+        Box::new(ListPostings::new(list))
+    }
 }
 
 impl<P: PostingsIter + ?Sized> PostingsIter for Box<P> {
@@ -3622,6 +3637,79 @@ impl PostingsIter for ListPostings {
     }
 }
 
+/// Element of a borrowed postings list.
+pub(crate) trait PostingsRef: Copy {
+    fn series_ref(self) -> u64;
+}
+
+impl PostingsRef for u32 {
+    #[inline]
+    fn series_ref(self) -> u64 {
+        u64::from(self)
+    }
+}
+
+impl PostingsRef for u64 {
+    #[inline]
+    fn series_ref(self) -> u64 {
+        self
+    }
+}
+
+impl PostingsRef for [u8; 4] {
+    #[inline]
+    fn series_ref(self) -> u64 {
+        u64::from(u32::from_be_bytes(self))
+    }
+}
+
+/// Postings iterator borrowing its list, matching Go `index.listPostings` and
+/// `index.bigEndianPostings` (which share the underlying slice rather than copying it).
+#[derive(Clone, Debug)]
+pub(crate) struct SlicePostings<'a, T> {
+    list: &'a [T],
+    cur: Option<u64>,
+}
+
+impl<'a, T: PostingsRef> SlicePostings<'a, T> {
+    pub(crate) fn new(list: &'a [T]) -> Self {
+        Self { list, cur: None }
+    }
+}
+
+impl<T: PostingsRef> PostingsIter for SlicePostings<'_, T> {
+    #[inline]
+    fn next(&mut self) -> bool {
+        let Some((first, rest)) = self.list.split_first() else {
+            return false;
+        };
+        self.cur = Some(first.series_ref());
+        self.list = rest;
+        true
+    }
+
+    #[inline]
+    fn seek(&mut self, x: u64) -> bool {
+        if self.cur.is_some_and(|cur| cur >= x) {
+            return true;
+        }
+        if self.list.first().is_some_and(|v| v.series_ref() < x) {
+            let skip = self.list.partition_point(|v| v.series_ref() < x);
+            self.list = &self.list[skip..];
+        }
+        self.next()
+    }
+
+    #[inline]
+    fn at(&self) -> u64 {
+        self.cur.unwrap_or(0)
+    }
+
+    fn err(&self) -> Option<&PostingsError> {
+        None
+    }
+}
+
 /// Big-endian uint32 postings iterator matching `index.bigEndianPostings`.
 #[derive(Clone, Debug)]
 pub struct BigEndianPostings {
@@ -3712,12 +3800,12 @@ impl PostingsIter for BigEndianPostings {
 }
 
 /// Intersection iterator matching `index.Intersect(...)`.
-pub struct IntersectPostings {
-    postings: Vec<Box<dyn PostingsIter>>,
+pub struct IntersectPostings<'a> {
+    postings: Vec<Box<dyn PostingsIter + 'a>>,
     current: u64,
 }
 
-pub fn intersect_iters(mut its: Vec<Box<dyn PostingsIter>>) -> Box<dyn PostingsIter> {
+pub fn intersect_iters<'a>(mut its: Vec<Box<dyn PostingsIter + 'a>>) -> Box<dyn PostingsIter + 'a> {
     if its.is_empty() || its.iter().any(|p| p.is_empty_sentinel()) {
         return Box::new(EmptyPostingsIter);
     }
@@ -3730,7 +3818,7 @@ pub fn intersect_iters(mut its: Vec<Box<dyn PostingsIter>>) -> Box<dyn PostingsI
     })
 }
 
-impl PostingsIter for IntersectPostings {
+impl PostingsIter for IntersectPostings<'_> {
     fn next(&mut self) -> bool {
         if !self.postings[0].next() {
             return false;
@@ -3787,61 +3875,174 @@ impl PostingsIter for IntersectPostings {
         }
         None
     }
+}
 
-    fn as_any(&self) -> &dyn Any {
-        self
+/// Loser tree over postings iterators, ported from github.com/bboreham/go-loser.
+///
+/// Nodes N and N+1 have parent N/2. The leaves are at `items.len()..`, the internal nodes hold the
+/// losers of their games and node 0 holds the winner.
+struct LoserTree<P> {
+    items: Vec<P>,
+    nodes: Vec<LoserNode>,
+}
+
+#[derive(Clone, Copy)]
+struct LoserNode {
+    /// Position of the loser (winner for node 0), or `CLOSED` for an exhausted leaf.
+    index: usize,
+    value: u64,
+}
+
+impl<P: PostingsIter> LoserTree<P> {
+    const CLOSED: usize = usize::MAX;
+
+    /// `items` must not be empty.
+    fn new(items: Vec<P>) -> Self {
+        let n = items.len();
+        let mut t = Self {
+            items,
+            nodes: vec![LoserNode { index: 0, value: 0 }; n * 2],
+        };
+        for leaf in n..n * 2 {
+            t.move_next(leaf);
+        }
+        // Initialized by the first call to `next` or `is_empty`.
+        t.nodes[0].index = Self::CLOSED;
+        t
+    }
+
+    fn set_leaf(&mut self, leaf: usize, open: bool) {
+        self.nodes[leaf] = if open {
+            LoserNode {
+                index: 0,
+                value: self.items[leaf - self.items.len()].at(),
+            }
+        } else {
+            LoserNode {
+                index: Self::CLOSED,
+                value: u64::MAX,
+            }
+        };
+    }
+
+    fn move_next(&mut self, leaf: usize) {
+        let n = self.items.len();
+        let open = self.items[leaf - n].next();
+        self.set_leaf(leaf, open);
+    }
+
+    #[inline]
+    fn at(&self) -> u64 {
+        self.nodes[0].value
+    }
+
+    fn next(&mut self) -> bool {
+        if self.nodes[0].index == Self::CLOSED {
+            return !self.is_empty();
+        }
+        if self.is_empty() {
+            return false;
+        }
+        let winner = self.nodes[0].index;
+        self.move_next(winner);
+        self.replay_games(winner);
+        !self.is_empty()
+    }
+
+    fn is_empty(&mut self) -> bool {
+        if self.nodes[0].index == Self::CLOSED {
+            let winner = self.play_game(1);
+            self.nodes[0] = LoserNode {
+                index: winner,
+                value: self.nodes[winner].value,
+            };
+        }
+        self.nodes[self.nodes[0].index].index == Self::CLOSED
+    }
+
+    /// Advances the current winner to `id`.
+    fn seek_winner(&mut self, id: u64) {
+        let winner = self.nodes[0].index;
+        let n = self.items.len();
+        let open = self.items[winner - n].seek(id);
+        self.set_leaf(winner, open);
+        self.replay_games(winner);
+    }
+
+    /// Finds the winner at `pos`, storing the losers of the games below it.
+    fn play_game(&mut self, pos: usize) -> usize {
+        if pos >= self.items.len() {
+            return pos;
+        }
+        let left = self.play_game(pos * 2);
+        let right = self.play_game(pos * 2 + 1);
+        let (loser, winner) = if self.nodes[left].value < self.nodes[right].value {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        self.nodes[pos] = LoserNode {
+            index: loser,
+            value: self.nodes[loser].value,
+        };
+        winner
+    }
+
+    /// Re-considers all games from leaf `pos`, the previous winner, up to the root.
+    fn replay_games(&mut self, pos: usize) {
+        let mut winner = LoserNode {
+            index: pos,
+            value: self.nodes[pos].value,
+        };
+        let mut n = pos >> 1;
+        while n != 0 {
+            let node = &mut self.nodes[n];
+            if node.value < winner.value {
+                std::mem::swap(node, &mut winner);
+            }
+            n >>= 1;
+        }
+        self.nodes[0] = winner;
     }
 }
 
 /// Union iterator matching `index.Merge(ctx, ...)`.
-pub struct MergedPostings {
-    p: Vec<Box<dyn PostingsIter>>,
-    heap: BinaryHeap<(Reverse<u64>, usize)>,
-    cur: u64,
-    has_cur: bool,
-    initialized: bool,
+pub struct MergedPostings<P> {
+    tree: LoserTree<P>,
+    cur: Option<u64>,
 }
 
-pub fn merge_iters(mut its: Vec<Box<dyn PostingsIter>>) -> Box<dyn PostingsIter> {
-    if its.is_empty() {
-        return Box::new(EmptyPostingsIter);
-    }
-    if its.len() == 1 {
-        return its.remove(0);
-    }
-    let cap = its.len();
-    Box::new(MergedPostings {
-        p: its,
-        heap: BinaryHeap::with_capacity(cap),
-        cur: 0,
-        has_cur: false,
-        initialized: false,
-    })
-}
-
-impl MergedPostings {
-    fn init(&mut self) {
-        self.initialized = true;
-        for (idx, it) in self.p.iter_mut().enumerate() {
-            if it.next() {
-                self.heap.push((Reverse(it.at()), idx));
-            }
+impl<P: PostingsIter> MergedPostings<P> {
+    /// `its` must not be empty.
+    fn new(its: Vec<P>) -> Self {
+        Self {
+            tree: LoserTree::new(its),
+            cur: None,
         }
     }
 }
 
-impl PostingsIter for MergedPostings {
+pub fn merge_iters<'a>(its: Vec<Box<dyn PostingsIter + 'a>>) -> Box<dyn PostingsIter + 'a> {
+    merge_typed_iters(its)
+}
+
+/// [`merge_iters`] over iterators of one type, which saves boxing each of them.
+pub(crate) fn merge_typed_iters<'a, P: PostingsIter + 'a>(
+    mut its: Vec<P>,
+) -> Box<dyn PostingsIter + 'a> {
+    match its.len() {
+        0 => Box::new(EmptyPostingsIter),
+        1 => Box::new(its.remove(0)),
+        _ => Box::new(MergedPostings::new(its)),
+    }
+}
+
+impl<P: PostingsIter> PostingsIter for MergedPostings<P> {
     fn next(&mut self) -> bool {
-        if !self.initialized {
-            self.init();
-        }
-        while let Some((Reverse(val), idx)) = self.heap.pop() {
-            if self.p[idx].next() {
-                self.heap.push((Reverse(self.p[idx].at()), idx));
-            }
-            if !self.has_cur || val != self.cur {
-                self.cur = val;
-                self.has_cur = true;
+        while self.tree.next() {
+            let val = self.tree.at();
+            if self.cur != Some(val) {
+                self.cur = Some(val);
                 return true;
             }
         }
@@ -3849,59 +4050,46 @@ impl PostingsIter for MergedPostings {
     }
 
     fn seek(&mut self, id: u64) -> bool {
-        if !self.initialized {
-            self.initialized = true;
-            for (idx, it) in self.p.iter_mut().enumerate() {
-                if it.seek(id) {
-                    self.heap.push((Reverse(it.at()), idx));
-                }
-            }
-            if let Some(&(Reverse(val), _)) = self.heap.peek() {
-                self.cur = val;
-                self.has_cur = true;
-                return true;
-            }
+        while !self.tree.is_empty() && self.tree.at() < id {
+            self.tree.seek_winner(id);
+        }
+        if self.tree.is_empty() {
             return false;
         }
-        while let Some(&(Reverse(top), _)) = self.heap.peek() {
-            if top >= id {
-                break;
-            }
-            let (_, idx) = self.heap.pop().unwrap();
-            if self.p[idx].seek(id) {
-                self.heap.push((Reverse(self.p[idx].at()), idx));
-            }
-        }
-        if let Some(&(Reverse(val), _)) = self.heap.peek() {
-            self.cur = val;
-            self.has_cur = true;
-            return true;
-        }
-        false
+        self.cur = Some(self.tree.at());
+        true
     }
 
     fn at(&self) -> u64 {
-        self.cur
+        self.cur.unwrap_or(0)
     }
 
     fn err(&self) -> Option<&PostingsError> {
-        for p in &self.p {
-            if let Some(e) = p.err() {
-                return Some(e);
-            }
-        }
-        None
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
+        self.tree.items.iter().find_map(|p| p.err())
     }
 }
 
+/// Retains the refs of sorted `acc` that are (`keep`) or are not (`!keep`) in the union of `lists`,
+/// by seeking through the merged lists like Go `Intersect(acc, Merge(lists))` and
+/// `Without(acc, Merge(lists))`.
+fn retain_by_union<T: PostingsRef>(acc: &mut Vec<T>, lists: &[&[T]], keep: bool) {
+    if lists.is_empty() {
+        if keep {
+            acc.clear();
+        }
+        return;
+    }
+    let mut union = MergedPostings::new(lists.iter().map(|l| SlicePostings::new(l)).collect());
+    acc.retain(|x| {
+        let x = x.series_ref();
+        (union.seek(x) && union.at() == x) == keep
+    });
+}
+
 /// Difference iterator matching `index.Without(full, drop)` and `newRemovedPostings`.
-pub struct RemovedPostings {
-    full: Box<dyn PostingsIter>,
-    remove: Box<dyn PostingsIter>,
+pub struct RemovedPostings<'a> {
+    full: Box<dyn PostingsIter + 'a>,
+    remove: Box<dyn PostingsIter + 'a>,
     cur: u64,
     positioned: bool,
     initialized: bool,
@@ -3909,8 +4097,8 @@ pub struct RemovedPostings {
     rok: bool,
 }
 
-impl RemovedPostings {
-    pub fn new(full: Box<dyn PostingsIter>, remove: Box<dyn PostingsIter>) -> Self {
+impl<'a> RemovedPostings<'a> {
+    pub fn new(full: Box<dyn PostingsIter + 'a>, remove: Box<dyn PostingsIter + 'a>) -> Self {
         Self {
             full,
             remove,
@@ -3923,10 +4111,10 @@ impl RemovedPostings {
     }
 }
 
-pub fn without_iters(
-    full: Box<dyn PostingsIter>,
-    drop: Box<dyn PostingsIter>,
-) -> Box<dyn PostingsIter> {
+pub fn without_iters<'a>(
+    full: Box<dyn PostingsIter + 'a>,
+    drop: Box<dyn PostingsIter + 'a>,
+) -> Box<dyn PostingsIter + 'a> {
     if full.is_empty_sentinel() {
         return Box::new(EmptyPostingsIter);
     }
@@ -3936,7 +4124,7 @@ pub fn without_iters(
     Box::new(RemovedPostings::new(full, drop))
 }
 
-impl PostingsIter for RemovedPostings {
+impl PostingsIter for RemovedPostings<'_> {
     fn next(&mut self) -> bool {
         if !self.initialized {
             self.fok = self.full.next();
@@ -3987,10 +4175,6 @@ impl PostingsIter for RemovedPostings {
             return Some(e);
         }
         self.remove.err()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 
@@ -4451,6 +4635,71 @@ mod tests {
         del.insert(big2);
         p.delete(&del, s3.as_slice());
         assert_eq!(p.all_postings(), vec![42, big1]);
+    }
+
+    #[test]
+    fn merged_postings_next_and_seek_agree_with_sorted_union() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        for round in 0..if cfg!(miri) { 20 } else { 2_000 } {
+            let lists: Vec<Vec<u64>> = (0..1 + rand(9))
+                .map(|_| {
+                    let set: std::collections::BTreeSet<u64> =
+                        (0..rand(12)).map(|_| rand(40)).collect();
+                    set.into_iter().collect()
+                })
+                .collect();
+            let union: Vec<u64> = lists
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<std::collections::BTreeSet<u64>>()
+                .into_iter()
+                .collect();
+            let its = || lists.iter().map(|l| SlicePostings::new(l)).collect();
+            let mut merged = MergedPostings::new(its());
+            assert_eq!(expand_postings(&mut merged).unwrap(), union, "{lists:?}");
+            assert!(!merged.next() && !merged.seek(0));
+
+            let mut merged = MergedPostings::new(its());
+            let mut cur: Option<u64> = None;
+            loop {
+                let (ok, want) = if rand(2) == 0 {
+                    let want = union.iter().copied().find(|&x| cur.is_none_or(|c| x > c));
+                    (merged.next(), want)
+                } else {
+                    let id = cur.unwrap_or(0) + rand(6);
+                    let want = union
+                        .iter()
+                        .copied()
+                        .find(|&x| x >= id && cur.is_none_or(|c| x >= c));
+                    (merged.seek(id), want)
+                };
+                assert_eq!(ok.then(|| merged.at()), want, "round {round} {lists:?}");
+                if want.is_none() {
+                    break;
+                }
+                cur = want;
+            }
+
+            let acc: Vec<u64> = (0..40).filter(|_| rand(3) == 0).collect();
+            let refs: Vec<&[u64]> = lists.iter().map(Vec::as_slice).collect();
+            for keep in [true, false] {
+                let mut got = acc.clone();
+                retain_by_union(&mut got, &refs, keep);
+                let want: Vec<u64> = acc
+                    .iter()
+                    .copied()
+                    .filter(|x| union.contains(x) == keep)
+                    .collect();
+                assert_eq!(got, want, "keep={keep} {lists:?}");
+            }
+        }
     }
 
     #[test]

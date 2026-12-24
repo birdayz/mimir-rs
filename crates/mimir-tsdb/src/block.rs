@@ -1210,6 +1210,91 @@ mod tests {
     }
 
     #[test]
+    fn matchers_over_many_values_agree_with_label_evaluation_in_head_and_block() {
+        use crate::matcher::MatchType::{Equal, NotEqual, RegexMatch, RegexNotMatch};
+        let dir = tempfile::tempdir().unwrap();
+        let uid = {
+            let db = crate::db::Tsdb::open(dir.path(), crate::db::TsdbOptions::default()).unwrap();
+            let mut app = db.appender();
+            for i in 0..600 {
+                let name = format!("m{}", i % 5);
+                let (pod, uid) = (format!("pod-{:03}", i / 5), format!("u{:x}", i * 7919));
+                let mut lbls = vec![("__name__", name.as_str())];
+                if i % 7 != 0 {
+                    lbls.push(("pod", pod.as_str()));
+                }
+                lbls.push(("uid", uid.as_str()));
+                app.append_float(None, &lbls, 1_000, i as f64).unwrap();
+            }
+            app.commit().unwrap();
+            let uid = db.compact_head_all().unwrap().unwrap();
+            db.close().unwrap();
+            uid
+        };
+        let blk = Block::open(dir.path().join(uid.to_string())).unwrap();
+        let all = blk
+            .postings_for_matchers_direct(&[LabelMatcher::new(Equal, "", "").unwrap()])
+            .unwrap();
+        assert_eq!(all.len(), 600);
+        let labels: Vec<crate::labels::Labels> = all
+            .iter()
+            .map(|&r| blk.index().series_labels(r).unwrap())
+            .collect();
+
+        // Head refs as stored in the block, and shifted so they straddle the u32 overflow.
+        let shift = u32::MAX as u64 - all[300];
+        let mut syms = crate::symbols::SymbolTable::new();
+        let heads = [0, shift].map(|by| {
+            let p = crate::postings::MemPostings::new();
+            for (&r, l) in all.iter().zip(&labels) {
+                let sl = crate::labels::SymbolLabels::from_pairs(&mut syms, l.iter());
+                p.add(r + by, &sl);
+            }
+            (by, p)
+        });
+
+        let terms = [
+            (Equal, "__name__", "m1"),
+            (RegexMatch, "__name__", "m1|m3"),
+            (NotEqual, "pod", ""),
+            (Equal, "pod", ""),
+            (RegexMatch, "pod", ".+"),
+            (RegexNotMatch, "pod", ".+"),
+            (RegexMatch, "pod", "pod-0.*"),
+            (RegexNotMatch, "pod", "pod-0.*"),
+            (RegexMatch, "pod", ".*7.*|"),
+            (RegexMatch, "uid", ".*a.+"),
+            (RegexNotMatch, "uid", ".*a.+"),
+            (NotEqual, "missing", ""),
+            (RegexNotMatch, "missing", "x.*"),
+        ];
+        for a in 0..terms.len() {
+            for b in a..terms.len() {
+                for c in b..terms.len() {
+                    let ms: Vec<LabelMatcher> = [a, b, c]
+                        .iter()
+                        .map(|&t| LabelMatcher::new(terms[t].0, terms[t].1, terms[t].2).unwrap())
+                        .collect();
+                    let want: Vec<u64> = all
+                        .iter()
+                        .zip(&labels)
+                        .filter(|(_, l)| ms.iter().all(|m| m.matches(l.get(&m.name))))
+                        .map(|(&r, _)| r)
+                        .collect();
+                    let ctx = [terms[a], terms[b], terms[c]];
+                    let got = blk.postings_for_matchers_direct(&ms).unwrap();
+                    assert_eq!(got, want, "block {ctx:?}");
+                    for (by, p) in &heads {
+                        let got = postings_for_matchers(&p.as_source(&syms), &ms).unwrap();
+                        let want: Vec<u64> = want.iter().map(|r| r + by).collect();
+                        assert_eq!(got, want, "head shift={by} {ctx:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shard_hashes_for_postings_singleflight_and_prunes_after_eviction() {
         let dir = tempfile::tempdir().unwrap();
         let uid = {
