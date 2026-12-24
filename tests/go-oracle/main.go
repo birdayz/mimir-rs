@@ -122,6 +122,10 @@ func main() {
 		out, err = cmdFormatPropagationTracker(input)
 	case "fast-regex-check":
 		out, err = cmdFastRegexCheck(input)
+	case "unicode-classes":
+		out, err = cmdUnicodeClasses()
+	case "regex-fuzz-check":
+		out, err = cmdRegexFuzzCheck(input)
 	case "yaml-v3-check":
 		out, err = cmdYamlV3Check(input)
 	case "traceparent-check":
