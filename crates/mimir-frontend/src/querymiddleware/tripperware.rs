@@ -503,6 +503,12 @@ impl TripperwareBuilder {
                 range_middleware.push(error_cache.clone());
             }
 
+            range_middleware.push(super::instrumentation::new_instrument_middleware(
+                "experimental_functions",
+                metrics.clone(),
+            ));
+            range_middleware.push(new_experimental_features_middleware(limits.clone()));
+
             let split_and_cache = if !config.use_mqe_for_splitting_and_caching_results
                 && (config.split_queries_by_interval > Duration::ZERO || config.cache_results)
             {
@@ -524,11 +530,6 @@ impl TripperwareBuilder {
                 None
             };
 
-            range_middleware.push(super::instrumentation::new_instrument_middleware(
-                "experimental_functions",
-                metrics.clone(),
-            ));
-            range_middleware.push(new_experimental_features_middleware(limits.clone()));
             let estimation = builder
                 .cardinality_cache
                 .as_ref()
@@ -557,7 +558,8 @@ impl TripperwareBuilder {
                         config.target_series_per_shard,
                         builder.sharding_counters.clone(),
                     )
-                    .with_metrics(builder.query_sharding_metrics.clone()),
+                    .with_metrics(builder.query_sharding_metrics.clone())
+                    .with_engine_options(config.engine.clone()),
                 )));
             }
             if config.max_retries > 0 {
@@ -614,7 +616,7 @@ impl TripperwareBuilder {
                     "spin_off_subqueries",
                     metrics.clone(),
                 ));
-                instant_middleware.push(super::spin_off_subqueries::new_middleware(
+                instant_middleware.push(super::spin_off_subqueries::new_middleware_with_engine(
                     limits.clone(),
                     split_and_cache,
                     super::subqueryspinoff::Options {
@@ -626,6 +628,7 @@ impl TripperwareBuilder {
                         .spin_off_metrics
                         .clone()
                         .unwrap_or_else(|| super::subqueryspinoff::metrics::Metrics::new(None)),
+                    config.engine.clone(),
                 ));
             }
             if let Some(estimation) = estimation {
@@ -646,7 +649,8 @@ impl TripperwareBuilder {
                         config.target_series_per_shard,
                         builder.sharding_counters.clone(),
                     )
-                    .with_metrics(builder.query_sharding_metrics.clone()),
+                    .with_metrics(builder.query_sharding_metrics.clone())
+                    .with_engine_options(config.engine.clone()),
                 )));
             }
             if config.max_retries > 0 {

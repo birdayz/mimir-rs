@@ -115,7 +115,7 @@ fn parent_reduces_shard_partials_without_filling_missing_steps() {
 }
 
 #[test]
-fn grouped_histogram_reduction_and_mixed_sample_warning() {
+fn grouped_histogram_reduction_loses_the_float_after_a_histogram() {
     use mimir_proto::compat::LabelAdapter;
     use mimir_proto::cortexpb::{FloatHistogram, FloatHistogramPair};
     let (out, _) = dispatch("sum by (job) (up)", false, |q| {
@@ -153,19 +153,15 @@ fn grouped_histogram_reduction_and_mixed_sample_warning() {
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].labels, vec![LabelAdapter::new("job", "a")]);
     assert!(result[0].samples.is_empty());
-    assert_eq!(result[0].histograms.len(), 1);
-    assert_eq!(result[0].histograms[0].timestamp_ms, 1000);
-    assert_eq!(
-        result[0].histograms[0].histogram.as_ref().unwrap().count,
-        4.
-    );
-    assert!(
-        out.warnings
-            .iter()
-            .any(|w| w.contains("mix of histograms and floats")),
-        "{:?}",
-        out.warnings
-    );
+    // The stale marker ending the histograms of the second shard shares the timestamp of its float,
+    // and Go's concreteSeriesIterator returns the histogram first, so the float is never seen.
+    let counts: Vec<_> = result[0]
+        .histograms
+        .iter()
+        .map(|h| (h.timestamp_ms, h.histogram.as_ref().unwrap().count))
+        .collect();
+    assert_eq!(counts, vec![(1000, 4.), (2000, 2.)]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
 #[test]

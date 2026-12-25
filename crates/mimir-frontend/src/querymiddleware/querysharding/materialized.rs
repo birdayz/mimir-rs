@@ -2,12 +2,18 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
-use super::super::roundtrip::{HandlerResult, MetricsQueryRequest, MiddlewareError, Response};
+use super::super::engine::promql_result_to_samples;
+use super::super::roundtrip::{
+    APIError, APIErrorType, EngineOptions, HandlerResult, MetricsQueryRequest, MiddlewareError,
+    Response,
+};
+use super::super::sharded_queryable::new_series_set_from_embedded_queries_results;
 use mimir_promql::engine::{
-    storage::{SeriesSet, VecSeriesSet},
-    Engine, EngineOpts, Querier, Queryable, StaticSeries, StorageSample, StorageSeries, Value,
+    engine::{EngineError, QueryOpts},
+    storage::{SelectHints, SeriesSet, VecSeriesSet},
+    Engine, EngineOpts, Querier, Queryable, StorageSample, StorageSeries, StorageSeriesTrait,
+    Value,
 };
 use mimir_promql::Expr;
 use mimir_proto::{
@@ -15,14 +21,13 @@ use mimir_proto::{
     cortexpb::{self, FloatHistogramPair, FloatSample},
     queryrangepb::{PrometheusData, PrometheusResponse, SampleStream},
 };
+use mimir_streamingpromql::operators::selectors as mqe;
+use mimir_streamingpromql::types::{FPoint, HPoint, MimirQueryOpts};
 use mimir_tsdb::{
     chunkenc::{CounterResetHint, FloatHistogram, HistogramSpan},
     labels::{Label, Labels},
     matcher::LabelMatcher,
 };
-
-/// Sample budget of the materialized engine; the direct fast path enforces the same one.
-const MAX_SAMPLES: usize = mimir_promql::engine::engine::DEFAULT_MAX_SAMPLES;
 
 type SelectorKey = Vec<(String, String, String)>;
 fn selector_key(matchers: &[LabelMatcher]) -> SelectorKey {
@@ -34,118 +39,334 @@ fn selector_key(matchers: &[LabelMatcher]) -> SelectorKey {
     key
 }
 
-struct Materialized(HashMap<SelectorKey, StaticSeries>);
-struct MaterializedQuerier(HashMap<SelectorKey, Box<dyn Querier>>);
-impl Queryable for Materialized {
-    fn querier(&self, mint: i64, maxt: i64) -> Result<Box<dyn Querier>, String> {
-        let mut children = HashMap::new();
-        for (key, series) in &self.0 {
-            children.insert(key.clone(), series.querier(mint, maxt)?);
+/// The engine evaluating the outer query over the results of the embedded queries
+/// (`ExecuteQueryOnQueryable` in querysharding.go).
+pub(crate) struct MaterializedEngine {
+    kind: EngineKind,
+    max_samples: usize,
+}
+
+enum EngineKind {
+    Prometheus(Box<Engine>),
+    Mimir(Result<Box<mimir_streamingpromql::Engine>, String>),
+}
+
+impl MaterializedEngine {
+    pub(crate) fn new(options: &EngineOptions) -> Self {
+        let interval = options.default_evaluation_interval.as_millis() as i64;
+        if options.mimir_query_engine {
+            let engine = mimir_streamingpromql::Engine::new(
+                mimir_streamingpromql::EngineOptions {
+                    no_step_subquery_interval_fn:
+                        mimir_streamingpromql::expression::NoStepSubqueryIntervalFn(Arc::new(
+                            move |_| interval,
+                        )),
+                    ..Default::default()
+                },
+                mimir_streamingpromql::QueryLimits::default(),
+            )
+            .map(|mut engine| {
+                engine.set_timeout(Some(options.timeout));
+                Box::new(engine)
+            });
+            return Self {
+                kind: EngineKind::Mimir(engine),
+                max_samples: usize::MAX,
+            };
         }
-        Ok(Box::new(MaterializedQuerier(children)))
+        Self {
+            kind: EngineKind::Prometheus(Box::new(Engine::new(EngineOpts {
+                enable_experimental_functions: true,
+                enable_binop_fill_modifiers: true,
+                enable_unquoted_utf8_names: true,
+                enable_delayed_name_removal: options.enable_delayed_name_removal,
+                max_samples: options.max_samples,
+                timeout: options.timeout,
+                no_step_subquery_interval_fn: Arc::new(move |_| interval),
+                ..Default::default()
+            }))),
+            max_samples: options.max_samples,
+        }
     }
 }
-impl Querier for MaterializedQuerier {
+
+#[derive(Clone)]
+struct Materialized(Arc<HashMap<SelectorKey, Vec<SampleStream>>>);
+
+enum Point {
+    Float(i64, f64),
+    Histogram(i64, FloatHistogram),
+}
+
+impl Materialized {
+    /// The series of `shardedQuerier.Select`, in the sample order of `concreteSeriesIterator`
+    /// (pkg/storage/series/series_set.go): at equal timestamps the histogram comes first.
+    fn select(&self, matchers: &[LabelMatcher], step: i64) -> Option<Vec<(Labels, Vec<Point>)>> {
+        let streams = self.0.get(&selector_key(matchers))?;
+        let set = new_series_set_from_embedded_queries_results(std::slice::from_ref(streams), step);
+        let series = set.series.into_iter().map(|s| {
+            let labels = Labels::from_labels(
+                s.labels
+                    .into_iter()
+                    .map(|l| Label::new(l.name, l.value))
+                    .collect(),
+            );
+            let mut points = Vec::with_capacity(s.samples.len() + s.histograms.len());
+            let mut floats = s.samples.into_iter().peekable();
+            for h in s.histograms {
+                while let Some(f) = floats.next_if(|f| f.timestamp_ms < h.timestamp_ms) {
+                    points.push(Point::Float(f.timestamp_ms, f.value));
+                }
+                let histogram = h.histogram.map_or_else(
+                    || FloatHistogram {
+                        sum: mimir_promql::engine::storage::STALE_NAN,
+                        ..Default::default()
+                    },
+                    from_proto,
+                );
+                points.push(Point::Histogram(h.timestamp_ms, histogram));
+            }
+            points.extend(floats.map(|f| Point::Float(f.timestamp_ms, f.value)));
+            (labels, points)
+        });
+        Some(series.collect())
+    }
+}
+
+const NO_EMBEDDED_QUERIES: &str = "no materialized data for selector";
+
+impl Queryable for Materialized {
+    fn querier(&self, _mint: i64, _maxt: i64) -> Result<Box<dyn Querier>, String> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Querier for Materialized {
     fn select(&self, sort: bool, matchers: &[LabelMatcher]) -> Box<dyn SeriesSet> {
-        match self.0.get(&selector_key(matchers)) {
-            Some(data) => data.select(sort, &[]),
-            None => Box::new(
-                VecSeriesSet::new(Vec::new())
-                    .with_error("no materialized data for selector".into()),
-            ),
-        }
+        self.select_with_hints(sort, &SelectHints::default(), matchers)
+    }
+
+    fn select_with_hints(
+        &self,
+        _sort: bool,
+        hints: &SelectHints,
+        matchers: &[LabelMatcher],
+    ) -> Box<dyn SeriesSet> {
+        let Some(series) = Materialized::select(self, matchers, hints.step) else {
+            return Box::new(
+                VecSeriesSet::new(Vec::new()).with_error(NO_EMBEDDED_QUERIES.to_string()),
+            );
+        };
+        let series = series.into_iter().map(|(labels, points)| {
+            let samples = points
+                .into_iter()
+                .map(|p| match p {
+                    Point::Float(t, f) => StorageSample {
+                        t,
+                        f,
+                        ..Default::default()
+                    },
+                    Point::Histogram(t, h) => StorageSample {
+                        t,
+                        fh: Some(h),
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            Box::new(StorageSeries::new(labels, samples)) as Box<dyn StorageSeriesTrait>
+        });
+        Box::new(VecSeriesSet::new(series.collect()))
+    }
+}
+
+impl mqe::Storage for Materialized {
+    fn querier(
+        &self,
+        _mint: i64,
+        _maxt: i64,
+    ) -> Result<Box<dyn mqe::StorageQuerier>, mimir_streamingpromql::types::Error> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl mqe::StorageQuerier for Materialized {
+    fn select(
+        &mut self,
+        hints: &mqe::SelectHints,
+        matchers: &[LabelMatcher],
+    ) -> Result<Box<dyn mqe::StorageSeriesSet>, mimir_streamingpromql::types::Error> {
+        let series = Materialized::select(self, matchers, hints.step).ok_or_else(|| {
+            mimir_streamingpromql::types::Error::Message(NO_EMBEDDED_QUERIES.to_string())
+        })?;
+        let series = series.into_iter().map(|(labels, points)| {
+            let samples = points
+                .into_iter()
+                .map(|p| match p {
+                    Point::Float(t, f) => mqe::StorageSample::Float(FPoint { t, f }),
+                    Point::Histogram(t, h) => mqe::StorageSample::Histogram(HPoint {
+                        t,
+                        h: Some(Arc::new(h)),
+                    }),
+                })
+                .collect();
+            Arc::new(mqe::MemorySeries { labels, samples }) as Arc<dyn mqe::StorageSeries>
+        });
+        Ok(Box::new(MaterializedSeriesSet {
+            series: series.collect(),
+            next: 0,
+        }))
+    }
+}
+
+struct MaterializedSeriesSet {
+    series: Vec<Arc<dyn mqe::StorageSeries>>,
+    next: usize,
+}
+
+impl mqe::StorageSeriesSet for MaterializedSeriesSet {
+    fn next(&mut self) -> bool {
+        self.next += 1;
+        self.next <= self.series.len()
+    }
+
+    fn at(&self) -> Option<Arc<dyn mqe::StorageSeries>> {
+        self.series.get(self.next.checked_sub(1)?).cloned()
     }
 }
 
 pub(crate) fn evaluate_materialized(
     req: &MetricsQueryRequest,
     entries: Vec<(Vec<LabelMatcher>, Vec<SampleStream>)>,
+    engine: &MaterializedEngine,
 ) -> HandlerResult {
-    evaluate_materialized_with_expr(req, None, entries)
+    evaluate_materialized_with_expr(req, None, entries, engine)
 }
 
 pub(crate) fn evaluate_materialized_with_expr(
     req: &MetricsQueryRequest,
     parsed_expr: Option<&Expr>,
     entries: Vec<(Vec<LabelMatcher>, Vec<SampleStream>)>,
+    engine: &MaterializedEngine,
 ) -> HandlerResult {
     match parsed_expr {
-        Some(expr) => match fast::try_evaluate(req, expr, entries) {
+        Some(expr) => match fast::try_evaluate(req, expr, entries, engine.max_samples) {
             fast::Outcome::Done(response) => Ok(response),
             fast::Outcome::Fallback(entries) => {
                 let req = req.with_expr(expr.clone())?;
-                evaluate_with_engine(&req, entries)
+                evaluate_with_engine(&req, entries, engine)
             }
         },
-        None => evaluate_with_engine(req, entries),
+        None => evaluate_with_engine(req, entries, engine),
     }
 }
 
 fn evaluate_with_engine(
     req: &MetricsQueryRequest,
     entries: Vec<(Vec<LabelMatcher>, Vec<SampleStream>)>,
+    engine: &MaterializedEngine,
 ) -> HandlerResult {
-    let mut selectors = HashMap::new();
-    for (matchers, streams) in entries {
-        let mut series = Vec::with_capacity(streams.len());
-        for stream in streams {
-            let labels = Labels::from_labels(
-                stream
-                    .labels
-                    .into_iter()
-                    .map(|l| Label::new(l.name, l.value))
-                    .collect(),
-            );
-            let mut samples: Vec<StorageSample> =
-                Vec::with_capacity(stream.samples.len() + stream.histograms.len());
-            samples.extend(stream.samples.into_iter().map(|s| StorageSample {
-                t: s.timestamp_ms,
-                f: s.value,
-                ..Default::default()
-            }));
-            for h in stream.histograms {
-                let histogram = h
-                    .histogram
-                    .ok_or_else(|| MiddlewareError::internal("nil histogram in child response"))?;
-                samples.push(StorageSample {
-                    t: h.timestamp_ms,
-                    fh: Some(from_proto(histogram)),
-                    ..Default::default()
-                });
-            }
-            if !samples.is_sorted_by_key(|s| s.t) {
-                samples.sort_by_key(|s| s.t);
-            }
-            series.push(Box::new(StorageSeries::new(labels, samples))
-                as Box<dyn mimir_promql::engine::StorageSeriesTrait>);
+    let storage = Materialized(Arc::new(
+        entries
+            .into_iter()
+            .map(|(matchers, streams)| (selector_key(&matchers), streams))
+            .collect(),
+    ));
+    let (result_type, result, warnings, infos) = match &engine.kind {
+        EngineKind::Prometheus(engine) => evaluate_with_prometheus_engine(req, storage, engine)?,
+        EngineKind::Mimir(Ok(engine)) => evaluate_with_mimir_engine(req, storage, engine)?,
+        EngineKind::Mimir(Err(err)) => return Err(MiddlewareError::internal(err.clone())),
+    };
+    Ok(Response::Prometheus(PrometheusResponse {
+        status: "success".into(),
+        data: Some(PrometheusData {
+            result_type,
+            result,
+        }),
+        warnings,
+        infos,
+        ..Default::default()
+    }))
+}
+
+type Evaluated = (String, Vec<SampleStream>, Vec<String>, Vec<String>);
+
+fn evaluate_with_mimir_engine(
+    req: &MetricsQueryRequest,
+    storage: Materialized,
+    engine: &mimir_streamingpromql::Engine,
+) -> Result<Evaluated, MiddlewareError> {
+    let lookback = i64::try_from(req.get_lookback_delta().as_millis()).unwrap_or(i64::MAX);
+    let opts = MimirQueryOpts::new(false, lookback, None, Vec::new());
+    let text = req.get_query();
+    let mut query = match req {
+        MetricsQueryRequest::Instant(r) => {
+            engine.new_instant_query_with_options(Arc::new(storage), &text, r.time, Some(&opts))
         }
-        series.sort_by(|a, b| a.labels().cmp(b.labels()));
-        selectors.insert(selector_key(&matchers), StaticSeries::new(series));
+        MetricsQueryRequest::Range(r) => engine.new_range_query_with_options(
+            Arc::new(storage),
+            &text,
+            r.start,
+            r.end,
+            r.step,
+            Some(&opts),
+        ),
+        MetricsQueryRequest::RemoteRead(_) => {
+            return Err(MiddlewareError::internal("unsupported query type"))
+        }
     }
-    // Child responses contain evaluated samples, not raw observations. Never
-    // fill a missing evaluation step from an earlier one using lookback.
-    let engine = Engine::new(EngineOpts {
-        lookback_delta: Duration::from_millis(1),
-        enable_experimental_functions: true,
-        enable_binop_fill_modifiers: true,
-        enable_unquoted_utf8_names: true,
-        max_samples: MAX_SAMPLES,
+    .map_err(MiddlewareError::bad_data)?;
+    let result = query.exec();
+    query.close();
+    if let Some(err) = result.error {
+        let error_type = match result.error_kind {
+            mimir_streamingpromql::QueryErrorKind::Timeout => APIErrorType::Timeout,
+            mimir_streamingpromql::QueryErrorKind::Canceled => APIErrorType::Canceled,
+            mimir_streamingpromql::QueryErrorKind::Other => APIErrorType::Exec,
+        };
+        return Err(MiddlewareError::from_api(APIError::new(error_type, err)));
+    }
+    let (result_type, streams) = promql_result_to_samples(&result.value);
+    Ok((
+        result_type.to_string(),
+        streams,
+        super::remove_all_annotation_position_information(&result.warnings),
+        super::remove_all_annotation_position_information(&result.infos),
+    ))
+}
+
+fn evaluate_with_prometheus_engine(
+    req: &MetricsQueryRequest,
+    storage: Materialized,
+    engine: &Engine,
+) -> Result<Evaluated, MiddlewareError> {
+    let opts = Some(QueryOpts {
+        lookback_delta: req.get_lookback_delta(),
         ..Default::default()
     });
-    let storage = Arc::new(Materialized(selectors));
     let text = req.get_query();
     let query = match req {
-        MetricsQueryRequest::Instant(r) => engine.new_instant_query(storage, None, &text, r.time),
-        MetricsQueryRequest::Range(r) => {
-            engine.new_range_query(storage, None, &text, r.start, r.end, r.step)
+        MetricsQueryRequest::Instant(r) => {
+            engine.new_instant_query(Arc::new(storage), opts, &text, r.time)
         }
-        _ => return Err(MiddlewareError::internal("unsupported query type")),
+        MetricsQueryRequest::Range(r) => {
+            engine.new_range_query(Arc::new(storage), opts, &text, r.start, r.end, r.step)
+        }
+        MetricsQueryRequest::RemoteRead(_) => {
+            return Err(MiddlewareError::internal("unsupported query type"))
+        }
     }
     .map_err(|e| MiddlewareError::bad_data(e.to_string()))?;
     let mut result = query.exec();
     query.close();
     if let Some(err) = result.error {
-        return Err(super::map_engine_error(MiddlewareError::from(
+        // `apierror.TypeForError` with the fallback of `mapEngineError`.
+        let error_type = match err {
+            EngineError::QueryTimeout => APIErrorType::Timeout,
+            EngineError::QueryCanceled => APIErrorType::Canceled,
+            _ => APIErrorType::Exec,
+        };
+        return Err(MiddlewareError::from_api(APIError::new(
+            error_type,
             err.to_string(),
         )));
     }
@@ -192,16 +413,7 @@ fn evaluate_with_engine(
         }],
     };
     let (warnings, infos) = result.warnings.as_strings("", 0, 0);
-    Ok(Response::Prometheus(PrometheusResponse {
-        status: "success".into(),
-        data: Some(PrometheusData {
-            result_type,
-            result: streams,
-        }),
-        warnings,
-        infos,
-        ..Default::default()
-    }))
+    Ok((result_type, streams, warnings, infos))
 }
 
 fn labels_to_proto(labels: Labels) -> Vec<LabelAdapter> {
@@ -338,6 +550,7 @@ mod fast {
         req: &MetricsQueryRequest,
         expr: &Expr,
         mut entries: Entries,
+        max_samples: usize,
     ) -> Outcome {
         let (grid, instant) = match req {
             MetricsQueryRequest::Instant(r) => (
@@ -358,7 +571,13 @@ mod fast {
             ),
             _ => return Outcome::Fallback(entries),
         };
-        if entries.len() != 1 || !eligible(&entries[0].1) {
+        if entries.len() != 1
+            || !eligible(&entries[0].1)
+            || !entries[0]
+                .1
+                .iter()
+                .all(|s| s.samples.iter().all(|s| grid.contains(s.timestamp_ms)))
+        {
             return Outcome::Fallback(entries);
         }
         let key = selector_key(&entries[0].0);
@@ -396,21 +615,21 @@ mod fast {
         streams.retain(|s| !s.samples.is_empty());
         // The engine charges every selected point, plus the aggregated output on top of it.
         let selected: usize = streams.iter().map(|s| s.samples.len()).sum();
-        if selected > MAX_SAMPLES {
+        if selected > max_samples {
             entries[0].1 = streams;
             return Outcome::Fallback(entries);
         }
         let result = match aggregate {
             None => streams,
             Some(agg) => {
-                let backup = (selected > MAX_SAMPLES / 2).then(|| streams.clone());
+                let backup = (selected > max_samples / 2).then(|| streams.clone());
                 let mut out = aggregate_streams(agg.op, &agg.grouping, agg.without, streams);
                 if !instant {
                     sort_streams(&mut out);
                 }
                 let produced: usize = out.iter().map(|s| s.samples.len()).sum();
                 if let Some(backup) = backup {
-                    if selected + produced > MAX_SAMPLES {
+                    if selected + produced > max_samples {
                         entries[0].1 = backup;
                         return Outcome::Fallback(entries);
                     }
@@ -623,6 +842,7 @@ mod tests {
     use crate::querymiddleware::model_extra::{
         PrometheusInstantQueryRequest, PrometheusRangeQueryRequest,
     };
+    use std::time::Duration;
 
     const STALE: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
 
@@ -747,6 +967,24 @@ mod tests {
         ]
     }
 
+    fn prometheus_engine(max_samples: usize) -> MaterializedEngine {
+        MaterializedEngine::new(&EngineOptions {
+            mimir_query_engine: false,
+            max_samples,
+            ..Default::default()
+        })
+    }
+
+    fn on_grid(req: &MetricsQueryRequest, streams: &[SampleStream]) -> bool {
+        let (start, end, step) = match req {
+            MetricsQueryRequest::Range(r) => (r.start, r.end, r.step),
+            _ => (req.get_start(), req.get_start(), 1),
+        };
+        streams.iter().flat_map(|s| &s.samples).all(|s| {
+            (start..=end).contains(&s.timestamp_ms) && (s.timestamp_ms - start) % step == 0
+        })
+    }
+
     type Normalized = (String, Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>);
 
     fn normalize(response: Response) -> Normalized {
@@ -783,20 +1021,27 @@ mod tests {
             .expect("selector");
         for req in requests(&expr) {
             let entries = vec![(matchers.clone(), streams.clone())];
-            let expected = normalize(evaluate_materialized(&req, entries.clone()).expect("engine"));
-            match fast::try_evaluate(&req, &expr, entries) {
+            let expected = normalize(
+                evaluate_materialized(&req, entries.clone(), &prometheus_engine(50_000_000))
+                    .expect("engine"),
+            );
+            match fast::try_evaluate(&req, &expr, entries, usize::MAX) {
                 fast::Outcome::Done(response) => {
                     assert!(expect_fast, "{query}: unexpectedly took the fast path");
                     assert_eq!(normalize(response), expected, "{query} {req:?}");
                 }
                 fast::Outcome::Fallback(_) => {
-                    assert!(!expect_fast, "{query}: fast path not taken for {req:?}");
+                    assert!(
+                        !expect_fast || !on_grid(&req, &streams),
+                        "{query}: fast path not taken for {req:?}"
+                    );
                 }
             }
             let via_public = evaluate_materialized_with_expr(
                 &req,
                 Some(&expr),
                 vec![(matchers.clone(), streams.clone())],
+                &prometheus_engine(50_000_000),
             )
             .expect("public");
             assert_eq!(normalize(via_public), expected, "{query} {req:?}");
@@ -875,7 +1120,7 @@ mod tests {
                 let entries = vec![(matchers.clone(), dataset())];
                 assert!(
                     matches!(
-                        fast::try_evaluate(&req, &expr, entries),
+                        fast::try_evaluate(&req, &expr, entries, usize::MAX),
                         fast::Outcome::Fallback(_)
                     ),
                     "{query} must fall back"
@@ -933,14 +1178,23 @@ mod tests {
         for req in requests(&sharded) {
             let sharded_req = req.with_expr(sharded.clone()).expect("with_expr");
             let entries = vec![(matchers.clone(), streams.clone())];
-            let expected =
-                normalize(evaluate_with_engine(&sharded_req, entries.clone()).expect("engine"));
-            match fast::try_evaluate(&req, &sharded, entries) {
+            let expected = normalize(
+                evaluate_with_engine(
+                    &sharded_req,
+                    entries.clone(),
+                    &prometheus_engine(50_000_000),
+                )
+                .expect("engine"),
+            );
+            match fast::try_evaluate(&req, &sharded, entries, usize::MAX) {
                 fast::Outcome::Done(response) => {
                     done += 1;
                     assert_eq!(normalize(response), expected, "{req:?}");
                 }
-                fast::Outcome::Fallback(_) => panic!("real sharded AST fell back: {req:?}"),
+                fast::Outcome::Fallback(_) => assert!(
+                    !on_grid(&req, &streams),
+                    "real sharded AST fell back: {req:?}"
+                ),
             }
         }
         assert!(done > 0);
@@ -958,7 +1212,7 @@ mod tests {
         let matchers = mimir_promql::extract_selectors(&expr).remove(0);
         let req = requests(&expr).remove(0);
         assert!(matches!(
-            fast::try_evaluate(&req, &expr, vec![(matchers, streams)]),
+            fast::try_evaluate(&req, &expr, vec![(matchers, streams)], usize::MAX),
             fast::Outcome::Fallback(_)
         ));
     }
@@ -972,7 +1226,7 @@ mod tests {
         let matchers = mimir_promql::extract_selectors(&expr).remove(0);
         let req = requests(&expr).remove(1);
         assert!(matches!(
-            fast::try_evaluate(&req, &expr, vec![(matchers, streams)]),
+            fast::try_evaluate(&req, &expr, vec![(matchers, streams)], usize::MAX),
             fast::Outcome::Fallback(_)
         ));
     }
@@ -984,6 +1238,8 @@ mod tests {
                 .map(|i| stream(&[("__name__", "foo"), ("i", &i.to_string())], &[(0, 1.0)]))
                 .collect()
         };
+        let max = 50_000;
+        let options = prometheus_engine(max);
         let run = |query: &str, streams: Vec<SampleStream>, fast_path: bool| {
             let (expr, _) = mimir_promql::promqlext::parse_expr(query);
             let expr = expr.expect("expr");
@@ -991,13 +1247,12 @@ mod tests {
             let req = requests(&expr).remove(0);
             let entries = vec![(matchers, streams)];
             let out = if fast_path {
-                evaluate_materialized_with_expr(&req, Some(&expr), entries)
+                evaluate_materialized_with_expr(&req, Some(&expr), entries, &options)
             } else {
-                evaluate_materialized(&req, entries)
+                evaluate_materialized(&req, entries, &options)
             };
             out.map(normalize).map_err(|e| e.to_string())
         };
-        let max = MAX_SAMPLES;
         let mut errors = 0;
         for (query, n) in [
             ("foo", max),

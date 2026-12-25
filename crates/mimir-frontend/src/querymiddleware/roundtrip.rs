@@ -747,8 +747,33 @@ pub fn query_type_for_path(path: &str) -> &'static str {
     }
 }
 
+/// The `-querier.*` PromQL engine options (`NewPromQLEngineOptions` in pkg/querier/engine/config.go)
+/// of the engine evaluating sharded and spun-off queries in the query-frontend.
+#[derive(Clone, Debug)]
+pub struct EngineOptions {
+    /// `-query-frontend.query-engine=mimir`.
+    pub mimir_query_engine: bool,
+    pub max_samples: usize,
+    pub timeout: Duration,
+    pub default_evaluation_interval: Duration,
+    pub enable_delayed_name_removal: bool,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            mimir_query_engine: true,
+            max_samples: 50_000_000,
+            timeout: Duration::from_secs(120),
+            default_evaluation_interval: Duration::from_secs(60),
+            enable_delayed_name_removal: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    pub engine: EngineOptions,
     pub split_queries_by_interval: Duration,
     pub results_cache: ResultsCacheConfig,
     pub cardinality_estimation_cache: CardinalityEstimationCacheConfig,
