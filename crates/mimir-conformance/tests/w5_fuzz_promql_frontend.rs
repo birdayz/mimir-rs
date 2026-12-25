@@ -2212,6 +2212,56 @@ fn mutate_tokens(rng: &mut Rng, expr: &str) -> String {
 }
 
 #[test]
+fn fuzz_promql_float_text_vs_go() {
+    oracle_bin_ready();
+    let mut rng = Rng::new(0xF10A7);
+    let instant = |expr: String| Q {
+        expr,
+        start_ms: 0,
+        end_ms: 0,
+        step_ms: 60_000,
+        instant: true,
+        delayed: false,
+    };
+    // Few significant bits below the last shortest decimal digit: many of them are exact ties.
+    let values: Vec<f64> = (0..20_000)
+        .map(|i| match i % 4 {
+            0 => (rng.next_u64() >> 11) as f64 / 2f64.powi(rng.range(1, 12) as i32),
+            1 => (rng.next_u64() >> 11) as f64 * 2f64.powi(rng.range(1, 30) as i32),
+            2 => {
+                (rng.next_u64() >> rng.range(11, 62)) as f64 * 2f64.powi(rng.range(-90, 90) as i32)
+            }
+            _ => f64::from_bits(rng.next_u64() >> 1),
+        })
+        .filter(|v| v.is_finite())
+        .collect();
+    let mut failures = Vec::new();
+    for (chunk, values) in values.chunks(1000).enumerate() {
+        let series: Vec<GenSeries> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut s = GenSeries::new(&[("__name__", "m"), ("id", &i.to_string())]);
+                s.floats = vec![(0, v.to_bits())];
+                s
+            })
+            .collect();
+        let q = instant("count_values by (id) (\"v\", m)".into());
+        let go = canonicalise(
+            go_results("prometheus", &series, std::slice::from_ref(&q)).remove(0),
+            false,
+        );
+        let rust = canonicalise(rust_prom_result(&q, &series), false);
+        if rust != go {
+            failures.push(format!("chunk {chunk}\n{}", describe_diff(&rust, &go)));
+        }
+        let literals: Vec<Q> = values.iter().map(|v| instant(format!("{v:e}"))).collect();
+        failures.extend(parse_differences(&literals).1);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn fuzz_promql_classic_sort_order_vs_go() {
     oracle_bin_ready();
     let mut rng = Rng::new(0x50F7);
@@ -3119,9 +3169,13 @@ fn fe_run(name: &str, seed: u64, random_count: usize) {
             }
             let mut go_varies = false;
             let mut go_matches = false;
+            let mut seen = vec![go.to_string()];
             for _ in 0..GO_STABILITY_RUNS {
                 let again = fe_go_outcomes(&series, &requests[..=i], sharded).swap_remove(i);
                 go_varies |= again != *go;
+                if !seen.contains(&again.to_string()) {
+                    seen.push(again.to_string());
+                }
                 go_matches |=
                     again == *rust || (go_varies && fe_unordered(&again) == fe_unordered(rust));
             }
@@ -3131,7 +3185,12 @@ fn fe_run(name: &str, seed: u64, random_count: usize) {
             }
             if go_varies {
                 unmatched += 1;
-                eprintln!("GO UNSTABLE, RUST NOT SEEN {path} {name} {}", r.desc);
+                eprintln!(
+                    "GO UNSTABLE, RUST NOT SEEN {path} {name} {}\n rust={rust}\n go ({} results)={}",
+                    r.desc,
+                    seen.len(),
+                    seen[..seen.len().min(3)].join("\n    ")
+                );
                 continue;
             }
             failures.push(format!(

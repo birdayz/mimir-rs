@@ -1,5 +1,6 @@
 //! Ported from github.com/prometheus/prometheus/promql/value.go
 
+use mimir_common::go_float;
 use mimir_tsdb::chunkenc::FloatHistogram;
 use mimir_tsdb::labels::Labels;
 
@@ -152,7 +153,7 @@ pub fn format_float(v: f64) -> String {
     } else if v == 0.0 && v.is_sign_negative() {
         "-0".to_string()
     } else {
-        format!("{v}")
+        go_float::shortest(v)
     }
 }
 
@@ -177,7 +178,7 @@ pub fn format_go_float(v: f64) -> String {
     }
     let a = v.abs();
     if !(1e-6..1e21).contains(&a) {
-        let s = format!("{v:e}");
+        let s = go_float::shortest_exp(v);
         if let Some((mant, exp)) = s.split_once('e') {
             let mant = mant.trim_end_matches('0').trim_end_matches('.');
             let exp: i32 = exp.parse().unwrap_or(0);
@@ -185,5 +186,5 @@ pub fn format_go_float(v: f64) -> String {
         }
         return s;
     }
-    format!("{v}")
+    go_float::shortest(v)
 }

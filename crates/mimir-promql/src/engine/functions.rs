@@ -2999,7 +2999,7 @@ fn format_open_metrics_float(v: f64) -> String {
     if v == 0.0 {
         return "0.0".to_string();
     }
-    let formatted = format!("{v}");
+    let formatted = mimir_common::go_float::shortest(v);
     if formatted.contains(['.', 'e']) {
         formatted
     } else {

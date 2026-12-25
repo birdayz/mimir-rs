@@ -1093,7 +1093,7 @@ fn format_float_f(v: f64) -> String {
         return "0".to_string();
     }
     // Go strconv.FormatFloat(v, 'f', -1, 64), as used by parser.NumberLiteral.
-    format!("{v}")
+    mimir_common::go_float::shortest(v)
 }
 
 /// Formats a duration in nanoseconds like prometheus/common/model.Duration.String().

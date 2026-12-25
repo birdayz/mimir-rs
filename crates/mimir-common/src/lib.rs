@@ -32,6 +32,7 @@ pub mod concurrency;
 pub mod errors;
 pub mod filepool;
 pub mod firewall_dialer;
+pub mod go_float;
 pub mod go_time;
 pub mod gosort;
 pub mod grpc;
