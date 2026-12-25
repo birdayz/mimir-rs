@@ -732,3 +732,66 @@ fn test_otel_ct_zero_ingestion() {
         assert_eq!(ts.samples[0].timestamp_ms, 100_000);
     }
 }
+
+fn label_values(out: &otel::ConversionOutput, name: &str) -> Vec<String> {
+    out.timeseries
+        .iter()
+        .flat_map(|ts| &ts.timeseries.as_ref().unwrap().labels)
+        .filter(|l| l.name == name)
+        .map(|l| l.value.clone())
+        .collect()
+}
+
+// Upstream: prometheusremotewrite/helper.go uses strconv.FormatFloat(v, 'f', -1, 64).
+#[test]
+fn le_and_quantile_labels_are_formatted_like_go() {
+    let values = [
+        -0.0,
+        2f64.powi(-25),
+        0.1,
+        1.0,
+        101390447851464.0 + 0.125,
+        1e21,
+    ];
+    let want = [
+        "-0",
+        "0.000000029802322387695312",
+        "0.1",
+        "1",
+        "101390447851464.12",
+        "1000000000000000000000",
+    ];
+    let mut md = histogram_metrics();
+    let metrics = &mut md.resource_metrics[0].scope_metrics[0].metrics;
+    let Some(otel::otlp::MetricData::Histogram(h)) = &mut metrics[0].data else {
+        panic!("histogram expected");
+    };
+    h.data_points[0].explicit_bounds = values.to_vec();
+    h.data_points[0].bucket_counts = vec![0; values.len() + 1];
+    metrics.push(otel::otlp::Metric {
+        name: "summary".to_string(),
+        description: String::new(),
+        unit: String::new(),
+        metadata: vec![],
+        data: Some(otel::otlp::MetricData::Summary(otel::otlp::Summary {
+            data_points: vec![otel::otlp::SummaryDataPoint {
+                attributes: vec![],
+                start_time_unix_nano: 0,
+                time_unix_nano: 1_000_000_000,
+                count: 0,
+                sum: 0.0,
+                quantile_values: values
+                    .iter()
+                    .map(|q| otel::otlp::ValueAtQuantile {
+                        quantile: *q,
+                        value: 1.0,
+                    })
+                    .collect(),
+                flags: 0,
+            }],
+        })),
+    });
+    let out = otel_metrics_to_series_and_metadata(&md, &ConversionOptions::default());
+    assert_eq!(label_values(&out, "le")[..values.len()], want);
+    assert_eq!(label_values(&out, "quantile"), want);
+}

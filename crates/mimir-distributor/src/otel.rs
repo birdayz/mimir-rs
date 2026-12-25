@@ -2658,10 +2658,8 @@ fn cleanup_unit(unit: &str) -> String {
     result.strip_prefix('_').unwrap_or(&result).to_string()
 }
 
+/// Go `strconv.FormatFloat(value, 'f', -1, 64)`.
 fn format_float(value: f64) -> String {
-    if value == 0.0 {
-        return "0".to_string();
-    }
     if value.is_nan() {
         return "NaN".to_string();
     }
@@ -2671,7 +2669,7 @@ fn format_float(value: f64) -> String {
     if value == f64::NEG_INFINITY {
         return "-Inf".to_string();
     }
-    format!("{value}")
+    mimir_common::go_float::shortest(value)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
