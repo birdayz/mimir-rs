@@ -1651,7 +1651,7 @@ fn populate_expr_series(
                 if let Ok(mut slot) = query.last_error_source.lock() {
                     *slot = set.err_source();
                 }
-                return Err(EngineError::Storage(err));
+                return Err(EngineError::Storage(format!("expanding series: {err}")));
             }
             let series: Vec<Arc<dyn StorageSeriesTrait>> =
                 series.into_iter().map(Arc::from).collect();
@@ -6154,7 +6154,10 @@ pub fn preprocess_expr(
     fold_query_context_functions(&mut expr, start, end, step);
     let start_ms = system_time_to_ms(start);
     let end_ms = system_time_to_ms(end);
-    resolve_durations(&mut expr, step, end_ms.saturating_sub(start_ms))?;
+    let query_range = Duration::from_millis(end_ms.saturating_sub(start_ms).max(0) as u64);
+    super::durations::DurationVisitor::new(step, query_range)
+        .visit(&mut expr)
+        .map_err(EngineError::InvalidQuery)?;
     resolve_start_end(&mut expr, start_ms, end_ms);
     let _ = enable_at_modifier;
     let _ = enable_negative_offset;
@@ -6229,139 +6232,6 @@ fn fold_query_context_functions(
         Expr::Paren(p) => fold_query_context_functions(&mut p.expr, start, end, step),
         Expr::Subquery(s) => fold_query_context_functions(&mut s.expr, start, end, step),
         _ => {}
-    }
-}
-
-fn resolve_durations(
-    expr: &mut Expr,
-    step: Duration,
-    query_range_ms: i64,
-) -> Result<(), EngineError> {
-    match expr {
-        Expr::VectorSelector(vs) => {
-            if let Some(e) = &vs.original_offset_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration is NaN or infinite".to_string(),
-                    ));
-                }
-                vs.original_offset_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-        }
-        Expr::MatrixSelector(m) => {
-            if let Some(e) = &m.range_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d <= 0.0 || d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration must be greater than 0".to_string(),
-                    ));
-                }
-                m.range_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            resolve_durations(&mut m.vector_selector, step, query_range_ms)?;
-        }
-        Expr::Subquery(s) => {
-            if let Some(e) = &s.original_offset_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                s.original_offset_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            if let Some(e) = &s.step_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d <= 0.0 || d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration must be greater than 0".to_string(),
-                    ));
-                }
-                s.step_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            if let Some(e) = &s.range_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d <= 0.0 || d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration must be greater than 0".to_string(),
-                    ));
-                }
-                s.range_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            resolve_durations(&mut s.expr, step, query_range_ms)?;
-        }
-        Expr::Paren(p) => resolve_durations(&mut p.expr, step, query_range_ms)?,
-        Expr::Unary(u) => resolve_durations(&mut u.expr, step, query_range_ms)?,
-        Expr::Binary(b) => {
-            resolve_durations(&mut b.lhs, step, query_range_ms)?;
-            resolve_durations(&mut b.rhs, step, query_range_ms)?;
-        }
-        Expr::Aggregate(a) => {
-            if let Some(e) = &mut a.expr {
-                resolve_durations(e, step, query_range_ms)?;
-            }
-            if let Some(p) = &mut a.param {
-                resolve_durations(p, step, query_range_ms)?;
-            }
-        }
-        Expr::Call(c) => {
-            for arg in &mut c.args.0 {
-                resolve_durations(arg, step, query_range_ms)?;
-            }
-        }
-        Expr::StepInvariant(s) => resolve_durations(&mut s.expr, step, query_range_ms)?,
-        _ => {}
-    }
-    Ok(())
-}
-
-fn duration_expr_value(
-    expr: &Expr,
-    step: Duration,
-    query_range_ms: i64,
-) -> Result<f64, EngineError> {
-    match expr {
-        Expr::NumberLiteral(n) => Ok(n.val),
-        Expr::Duration(d) => {
-            let lhs = d
-                .lhs
-                .as_deref()
-                .map(|e| duration_expr_value(e, step, query_range_ms))
-                .transpose()?
-                .unwrap_or(0.0);
-            let rhs = d
-                .rhs
-                .as_deref()
-                .map(|e| duration_expr_value(e, step, query_range_ms))
-                .transpose()?
-                .unwrap_or(0.0);
-            match d.op {
-                ItemType::Step => Ok(step.as_secs_f64()),
-                ItemType::Range => Ok(query_range_ms as f64 / 1000.0),
-                ItemType::MinOf => Ok(if lhs > rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::MaxOf => Ok(if lhs < rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::Add => Ok(if d.lhs.is_none() { rhs } else { lhs + rhs }),
-                ItemType::Sub => Ok(if d.lhs.is_none() { -rhs } else { lhs - rhs }),
-                ItemType::Mul => Ok(lhs * rhs),
-                ItemType::Div => {
-                    if rhs == 0.0 {
-                        Err(EngineError::InvalidQuery("division by zero".to_string()))
-                    } else {
-                        Ok(lhs / rhs)
-                    }
-                }
-                ItemType::Mod => {
-                    if rhs == 0.0 {
-                        Err(EngineError::InvalidQuery("modulo by zero".to_string()))
-                    } else {
-                        Ok(lhs % rhs)
-                    }
-                }
-                ItemType::Pow => Ok(mimir_common::math_util::pow(lhs, rhs)),
-                _ => Err(EngineError::InvalidQuery(format!(
-                    "unexpected duration expression operator {d:?}"
-                ))),
-            }
-        }
-        _ => Err(EngineError::InvalidQuery(
-            "unexpected duration expression type".to_string(),
-        )),
     }
 }
 
