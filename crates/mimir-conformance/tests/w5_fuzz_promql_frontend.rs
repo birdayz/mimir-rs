@@ -1768,6 +1768,13 @@ fn fuzz_promql_classic_vs_mqe_vs_go_seed_b() {
 }
 
 #[test]
+fn fuzz_promql_seeds_that_found_classic_engine_bugs() {
+    for seed in [100662, 100675, 101234, 101442, 101806, 101815, 200007] {
+        run_fuzz(&format!("sweep{seed}"), seed, 3, 80);
+    }
+}
+
+#[test]
 fn fuzz_promql_exploratory_sweep() {
     let n: u64 = std::env::var("W5_SWEEP")
         .ok()
@@ -1893,6 +1900,412 @@ fn fuzz_promql_math_functions_bit_exact() {
         );
     }
 }
+#[test]
+fn fuzz_promql_parse_errors_vs_go() {
+    let n: u64 = std::env::var("W5_PARSE_SWEEP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let base: u64 = std::env::var("W5_PARSE_BASE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let mut failures = Vec::new();
+    let mut errors = 0usize;
+    for seed in base..base + n {
+        let mut rng = Rng::new(seed);
+        let queries: Vec<Q> = gen_queries(&mut rng, 400)
+            .into_iter()
+            .map(|mut q| {
+                q.expr = mutate_tokens(&mut rng, &q.expr);
+                q
+            })
+            .collect();
+        let (e, f) = parse_differences(&queries);
+        errors += e;
+        failures.extend(f);
+    }
+    eprintln!("parse: errors={errors} failures={}", failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// yacc reports the error of a rule before the lexer error of the next token if it reduces the rule
+/// without a lookahead, so pair every such rule with the lexer errors that can follow it.
+#[test]
+fn fuzz_promql_parse_error_order_vs_go() {
+    let rules = [
+        "foo @ 1 @ 2",
+        "foo @ 1 @ end()",
+        "foo[5m] @ 1 @ 2",
+        "foo[5m:1m] @ 1 @ start()",
+        "sum(foo) @ 1",
+        "sum(foo) @ start()",
+        "foo @ Inf",
+        "foo @ 1e40",
+        "foo offset 5m offset 5m",
+        "foo offset 5m offset -5m",
+        "foo offset 5m offset step()",
+        "foo offset 5m offset (1m + 1m)",
+        "foo offset 5m offset (5m)",
+        "foo offset 5m offset -(5m)",
+        "foo offset 5m offset min(1m, 2m)",
+        "foo offset (5m)",
+        "foo offset (5m) + 1m",
+        "foo offset (5m) * 2",
+        "foo offset (5m) + bar",
+        "foo offset -(5m) + 1m",
+        "foo offset 5m + 1m",
+        "foo offset step() + 1m",
+        "foo offset min_of(1m, 2m) + 1m",
+        "foo offset -step() * 2",
+        "foo offset 5m offset (1m) + 2m",
+        "foo offset (99999999999999y)",
+        "foo offset -(99999999999999y)",
+        "foo[5m] offset (5m)",
+        "foo[5m:1m] offset (5m) - 1m",
+        "foo[(5m) + 1m]",
+        "foo[-(5m)]",
+        "foo[5m + step()]",
+        "foo[2^2]",
+        "foo[2^-2:1m]",
+        "foo offset 5m offset min_of(1m, 2m)",
+        "foo offset 5m offset max_of(step(), range())",
+        "foo offset 5m offset -step()",
+        "sum(foo) offset 5m",
+        "foo offset 99999999999999y",
+        "foo offset -99999999999999y",
+        "sum(foo)[5m]",
+        "foo @ 1 [5m]",
+        "foo offset 1m [5m]",
+        "foo[0m]",
+        "foo[-5m]",
+        "foo[0]",
+        "foo[5m:0m]",
+        "foo[5m / 0]",
+        "foo[5m % 0]",
+        "foo[1m:5m / 0]",
+        "foo[(5m / 0)]",
+        "foo[99999999999999y]",
+        "foo anchored smoothed",
+        "foo[5m] smoothed anchored",
+        "sum(foo) anchored",
+        "sum(foo) smoothed",
+        "foo[5m:1m] anchored",
+        "foo[5m:1m] smoothed",
+        "sum(foo, foo)",
+        "sum by (x) (foo, foo)",
+        "sum(foo, foo) by (x)",
+        "sum()",
+        "sum by (x) ()",
+        "sum() by (x)",
+        "topk(foo)",
+        "topk without (x) (foo)",
+        "topk(foo) without (x)",
+        "sum by (\"\") (foo)",
+        "sum(foo) by (\"\")",
+        "sum by (x, \"\"",
+        "sum(foo,)",
+        "sum by (x) (foo,)",
+        "nope(foo)",
+        "nope()",
+        "abs(foo,)",
+        "step(foo)",
+        "foo + on(\"\") bar",
+        "foo + ignoring(\"\")",
+        "foo + on(x) group_left(\"\")",
+        "foo + fill(99999999999999y)",
+        "foo + fill(-99999999999999y)",
+        "foo{x=~\"(\"",
+        "foo{x=~\"(\"}",
+        "foo{\"a\", \"b\"}",
+        "foo{x + \"a\"",
+        "\"\\z\"",
+        "{\"\\z\"",
+        "{}",
+        "foo{__name__=\"bar\"}",
+        "99999999999999y",
+        "0x",
+        "1e",
+        "0x1f",
+        "0x1_f",
+        "0xfffffffffffffffff",
+        "0b101",
+        "0b12",
+        "0o17",
+        "0o18",
+        "017",
+        "09",
+        "1_000",
+        "1__0",
+        "1_",
+        "1_000.5",
+        "99999999999999999999",
+        "1e999",
+        "1.5e-3",
+        ".5",
+        "1.",
+        "sum by (\"a\\u0301\\x01\") (foo)",
+        "foo{\"\\x01\"=\"\\u200b\"}",
+        "-\"a\"",
+        "-foo[5m]",
+        "1 and 2",
+        "foo and bool bar",
+        "foo + bool bar",
+        "foo + on(x) 1",
+        "1 + on(x) foo",
+        "foo and on(x) group_left bar",
+        "foo + on(x) group_left(x) bar",
+    ];
+    let followers = [
+        "",
+        ")",
+        "]",
+        "}",
+        " )",
+        " ]",
+        " $",
+        " \"x",
+        " 'x",
+        " 5mm",
+        " \u{1}",
+        " \u{a0}",
+        " \u{200b}",
+        " \\",
+        " \"\\z\"",
+        " ~",
+        " !",
+        " ;",
+        " a:b:$",
+        " by )",
+        " + )",
+        ", )",
+        " @ )",
+        " offset )",
+        " [ )",
+        " [5m )",
+        " [5m] )",
+        " foo",
+        " 1",
+        " (",
+        " {",
+        " [",
+    ];
+    let mut exprs = Vec::new();
+    for rule in rules {
+        for follower in followers {
+            for prefix in ["", "(", "abs(", "sum(", "foo + "] {
+                exprs.push(format!("{prefix}{rule}{follower}"));
+            }
+        }
+    }
+    let queries: Vec<Q> = exprs
+        .into_iter()
+        .map(|expr| Q {
+            expr,
+            start_ms: 0,
+            end_ms: 0,
+            step_ms: 60_000,
+            instant: true,
+            delayed: false,
+        })
+        .collect();
+    let (errors, failures) = parse_differences(&queries);
+    eprintln!("parse order: errors={errors} failures={}", failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The number of queries that Go rejects, and the queries where the Rust result is different.
+fn parse_differences(queries: &[Q]) -> (usize, Vec<String>) {
+    let parser = mimir_promql::new_parser(mimir_promql::Options {
+        enable_unquoted_utf8_names: true,
+        ..mimir_promql::promqlext::new_promql_parser_options()
+    });
+    let mut errors = 0;
+    let mut failures = Vec::new();
+    for (q, go) in queries.iter().zip(go_parse_results(queries)) {
+        errors += usize::from(go.is_err());
+        let rust = match mimir_promql::Parser::parse_expr(&parser, &q.expr) {
+            (_, Err(e)) => Err(e.to_string()),
+            (expr, Ok(())) => Ok(expr.map(|e| e.to_string()).unwrap_or_default()),
+        };
+        if rust != go {
+            failures.push(format!(
+                "PARSE DIVERGENCE {:?}\n rust={rust:?}\n go  ={go:?}",
+                q.expr
+            ));
+        }
+    }
+    (errors, failures)
+}
+
+/// The printed expression, or the error, that Go's parser returns.
+fn go_parse_results(queries: &[Q]) -> Vec<Result<String, String>> {
+    let request = json!({"queries": queries.iter().map(Q::oracle_json).collect::<Vec<_>>()});
+    let resp: Json = invoke_oracle("prom-parser-check", &request).expect("go parser oracle");
+    let results = resp["results"].as_array().expect("results");
+    assert_eq!(queries.len(), results.len());
+    results
+        .iter()
+        .map(|r| {
+            let text = |v: &Json| v.as_str().unwrap_or_default().to_string();
+            if r["type"] == "ok" {
+                Ok(text(&r["string"]["f"]))
+            } else {
+                Err(text(&r["error"]))
+            }
+        })
+        .collect()
+}
+
+fn mutate_tokens(rng: &mut Rng, expr: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    for c in expr.chars() {
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        match tokens.last_mut() {
+            Some(t) if word(c) && t.chars().all(word) => t.push(c),
+            _ => tokens.push(c.to_string()),
+        }
+    }
+    let extra = [
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        ",",
+        "+",
+        "by",
+        "on",
+        "foo",
+        "1",
+        "5m",
+        "\"s\"",
+        "@",
+        "offset",
+        ":",
+        "=",
+        "=~",
+        "bool",
+        "group_left",
+        "sum",
+        "rate",
+        "-",
+        "and",
+        "start",
+    ];
+    for _ in 0..rng.range(1, 2) {
+        let i = rng.below(tokens.len() as u64) as usize;
+        match rng.below(4) {
+            0 if tokens.len() > 1 => {
+                tokens.remove(i);
+            }
+            1 => {
+                let t = format!(" {} ", rng.pick(&extra));
+                tokens.insert(i, t);
+            }
+            2 => tokens[i] = format!(" {} ", rng.pick(&extra)),
+            _ => tokens.truncate(i.max(1)),
+        }
+    }
+    tokens.concat()
+}
+
+#[test]
+fn fuzz_promql_classic_sort_order_vs_go() {
+    oracle_bin_ready();
+    let mut rng = Rng::new(0x50F7);
+    let names = [
+        "",
+        "a",
+        "b",
+        "a1",
+        "a01",
+        "a2",
+        "a10",
+        "1",
+        "01",
+        "10",
+        "2b",
+        "02b",
+        "b-1",
+        "b-",
+        "é1",
+        "é10",
+        "99999999999999999999",
+        "99999999999999999998",
+        "a1b",
+        "a1b2",
+    ];
+    let values = [
+        f64::NAN,
+        0.0,
+        -0.0,
+        1.0,
+        1.0,
+        2.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut failures = Vec::new();
+    for round in 0..40 {
+        let count = *rng.pick(&[2i64, 5, 12, 13, 30, 60, 120]);
+        let mut series: Vec<GenSeries> = (0..count)
+            .map(|i| {
+                let id = i.to_string();
+                let mut pairs = vec![("__name__", "m"), ("id", id.as_str())];
+                for label in ["x", "y"] {
+                    let v = *rng.pick(&names);
+                    if !v.is_empty() {
+                        pairs.push((label, v));
+                    }
+                }
+                let mut s = GenSeries::new(&pairs);
+                s.floats = (0..20)
+                    .map(|j| (j * 1000, rng.pick(&values).to_bits()))
+                    .collect();
+                s
+            })
+            .collect();
+        series.sort_by_cached_key(GenSeries::rust_labels);
+        let queries: Vec<Q> = [
+            "sort(m)",
+            "sort_desc(m)",
+            "sort_by_label(m, \"x\")",
+            "sort_by_label_desc(m, \"x\")",
+            "sort_by_label(m, \"y\", \"x\")",
+            "sort_by_label_desc(m, \"y\", \"x\")",
+            "quantile(0.5, m)",
+            "quantile_over_time(0.4, m[20s])",
+            "topk(3, m)",
+            "bottomk(3, m)",
+        ]
+        .iter()
+        .map(|e| Q {
+            expr: (*e).to_string(),
+            start_ms: 19_000,
+            end_ms: 19_000,
+            step_ms: 60_000,
+            instant: true,
+            delayed: false,
+        })
+        .collect();
+        let go = go_results("prometheus", &series, &queries);
+        for (q, go) in queries.iter().zip(go) {
+            let go = canonicalise(go, q.keeps_order());
+            let rust = canonicalise(rust_prom_result(q, &series), q.keeps_order());
+            if rust != go {
+                failures.push(format!(
+                    "round {round} n={count} {}\n{}",
+                    q.expr,
+                    describe_diff(&rust, &go)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 // ===========================================================================
 // Query-frontend differential fuzz: unsharded direct vs sharded + split + cached
 // ===========================================================================
@@ -2062,6 +2475,7 @@ fn fe_downstream(series: Arc<Vec<GenSeries>>, calls: Arc<AtomicUsize>) -> Arc<dy
                 enable_experimental_functions: true,
                 enable_binop_fill_modifiers: true,
                 enable_unquoted_utf8_names: true,
+                enable_delayed_name_removal: false,
                 no_step_subquery_interval_fn: Arc::new(|_| 60_000),
                 ..EngineOpts::default()
             });
@@ -2220,6 +2634,8 @@ fn fe_limits(sharded: bool) -> Arc<MockLimits> {
         max_query_parallelism: 8,
         results_cache_ttl: Duration::from_secs(3600),
         results_cache_out_of_order_window_ttl: Duration::from_secs(3600),
+        enabled_promql_experimental_functions: vec!["all".into()],
+        enabled_promql_binop_fill_modifiers: vec!["all".into()],
         ..Default::default()
     })
 }
@@ -2241,6 +2657,10 @@ fn fe_tripperware(
         },
         cache_results: sharded && cache.is_some(),
         sharded_queries: sharded,
+        engine: mimir_frontend::querymiddleware::roundtrip::EngineOptions {
+            mimir_query_engine: fe_engine() == "mimir",
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut b = TripperwareBuilder::new(
@@ -2265,7 +2685,11 @@ type FeOutcome = Result<(u16, Vec<u8>), String>;
 fn fe_do(rt: &Arc<dyn RoundTripper>, req: &http::Request<Vec<u8>>) -> FeOutcome {
     match rt.round_trip(req) {
         Ok(resp) => Ok((resp.status().as_u16(), resp.body().clone())),
-        Err(e) => Err(e.to_string()),
+        Err(e) => {
+            let e =
+                e.into_api_error(mimir_frontend::querymiddleware::roundtrip::APIErrorType::None);
+            Err(format!("{}: {}", e.error_type.as_str(), e.message))
+        }
     }
 }
 
@@ -2546,6 +2970,96 @@ fn fe_gen_cases(rng: &mut Rng, random_count: usize) -> Vec<FeCase> {
     cases
 }
 
+const FE_SHARDS: usize = 4;
+const FE_SPLIT_INTERVAL: Duration = Duration::from_secs(150);
+
+struct FeReplay {
+    desc: String,
+    request: Json,
+    sharding_changes_result: bool,
+    direct: Json,
+    sharded: Json,
+}
+
+#[derive(Deserialize)]
+struct FeGoResponse {
+    status: u16,
+    body: String,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Deserialize)]
+struct FeGoResponses {
+    responses: Vec<FeGoResponse>,
+}
+
+/// The query-frontend engine evaluating the sharded queries: "mimir" (Go's default) or "prometheus".
+fn fe_engine() -> String {
+    std::env::var("W5_FE_ENGINE").unwrap_or_else(|_| "mimir".into())
+}
+
+fn fe_oracle_request(req: &http::Request<Vec<u8>>) -> Json {
+    let headers: BTreeMap<&str, &str> = req
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+        .collect();
+    json!({"uri": req.uri().to_string(), "headers": headers})
+}
+
+fn fe_go_outcomes(series: &[GenSeries], requests: &[Json], sharded: bool) -> Vec<Json> {
+    let resp: FeGoResponses = invoke_oracle(
+        "frontend-query-exact",
+        &json!({
+            "series": series.iter().map(GenSeries::oracle_json).collect::<Vec<_>>(),
+            "shards": if sharded { FE_SHARDS } else { 0 },
+            "split_interval_ms": if sharded { FE_SPLIT_INTERVAL.as_millis() as u64 } else { 0 },
+            "cache": sharded,
+            "engine": fe_engine(),
+            "requests": requests,
+        }),
+    )
+    .expect("go frontend oracle");
+    assert_eq!(requests.len(), resp.responses.len());
+    resp.responses
+        .into_iter()
+        .map(|r| {
+            fe_normalise(&if r.error.is_empty() {
+                Ok((r.status, r.body.into_bytes()))
+            } else {
+                Err(r.error)
+            })
+        })
+        .collect()
+}
+
+/// Go collects annotations in maps, so their order is random; everything else is compared as is.
+fn fe_normalise(outcome: &FeOutcome) -> Json {
+    match outcome {
+        Err(e) => json!({ "error": e }),
+        Ok((status, body)) => {
+            let mut body: Json = serde_json::from_slice(body)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(body)));
+            for key in ["warnings", "infos"] {
+                if let Some(Json::Array(items)) = body.get_mut(key) {
+                    items.sort_by_key(|i| i.to_string());
+                }
+            }
+            json!({"status": status, "body": body})
+        }
+    }
+}
+
+/// Go's `count_values` orders its groups by map iteration.
+fn fe_unordered(outcome: &Json) -> Json {
+    let mut outcome = outcome.clone();
+    if let Some(Json::Array(result)) = outcome.pointer_mut("/body/data/result") {
+        result.sort_by_key(|r| r.to_string());
+    }
+    outcome
+}
+
 fn fe_run(name: &str, seed: u64, random_count: usize) {
     let mut rng = Rng::new(seed);
     // The ±Inf / 1e308 edge series make sums depend on operand order, which sharding changes by design.
@@ -2568,6 +3082,7 @@ fn fe_run(name: &str, seed: u64, random_count: usize) {
     );
     let mut failures = Vec::new();
     let mut executed = 0usize;
+    let mut replays = Vec::new();
     for case in &cases {
         let ordered = case.expr.trim_start().starts_with("sort");
         let mut requests = vec![fe_request(case, None)];
@@ -2580,20 +3095,58 @@ fn fe_run(name: &str, seed: u64, random_count: usize) {
             let want = fe_do(&direct, req);
             let got = fe_do(&full, req);
             executed += 1;
-            if let Some(diff) = fe_compare(&want, &got, case.exact, ordered) {
-                failures.push(format!(
-                    "{name} {:?} {} no_store={}\n{diff}",
-                    case.expr,
-                    req.uri(),
-                    case.no_store
-                ));
-            }
+            replays.push(FeReplay {
+                desc: format!("{:?} {} no_store={}", case.expr, req.uri(), case.no_store),
+                request: fe_oracle_request(req),
+                sharding_changes_result: fe_compare(&want, &got, case.exact, ordered).is_some(),
+                direct: fe_normalise(&want),
+                sharded: fe_normalise(&got),
+            });
         }
     }
+    let requests: Vec<Json> = replays.iter().map(|r| r.request.clone()).collect();
+    let go_direct = fe_go_outcomes(&series, &requests, false);
+    let go_sharded = fe_go_outcomes(&series, &requests, true);
+    let mut unstable = 0usize;
+    let mut unmatched = 0usize;
+    for (i, r) in replays.iter().enumerate() {
+        for (path, sharded, rust, go) in [
+            ("DIRECT", false, &r.direct, &go_direct[i]),
+            ("SHARDED", true, &r.sharded, &go_sharded[i]),
+        ] {
+            if rust == go {
+                continue;
+            }
+            let mut go_varies = false;
+            let mut go_matches = false;
+            for _ in 0..GO_STABILITY_RUNS {
+                let again = fe_go_outcomes(&series, &requests[..=i], sharded).swap_remove(i);
+                go_varies |= again != *go;
+                go_matches |=
+                    again == *rust || (go_varies && fe_unordered(&again) == fe_unordered(rust));
+            }
+            if go_matches {
+                unstable += 1;
+                continue;
+            }
+            if go_varies {
+                unmatched += 1;
+                eprintln!("GO UNSTABLE, RUST NOT SEEN {path} {name} {}", r.desc);
+                continue;
+            }
+            failures.push(format!(
+                "FRONTEND {path} DIVERGENCE {name} {}\n rust={}\n go  ={}",
+                r.desc,
+                rust.to_string().chars().take(1500).collect::<String>(),
+                go.to_string().chars().take(1500).collect::<String>()
+            ));
+        }
+    }
+    let changed = replays.iter().filter(|r| r.sharding_changes_result).count();
     TOTAL_FRONTEND_CASES.fetch_add(executed, Ordering::SeqCst);
     let c = counters.lock();
     eprintln!(
-        "{name}: executed={executed} sharding attempts={} successes={} sharded_queries={} downstream: direct={} sharded={} cache fetch={} store={} failures={}",
+        "{name}: executed={executed} sharding-changes-result={changed} go-nondeterministic={unstable} go-nondeterministic-unmatched={unmatched} sharding attempts={} successes={} sharded_queries={} downstream: direct={} sharded={} cache fetch={} store={} failures={}",
         c.sharding_attempts, c.sharding_successes, c.sharded_queries,
         baseline_calls.load(Ordering::SeqCst), sharded_calls.load(Ordering::SeqCst),
         cache.count_fetch_calls(), cache.count_store_calls(), failures.len()
@@ -2632,9 +3185,13 @@ fn fuzz_frontend_exploratory_sweep() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let base: u64 = std::env::var("W5_FE_BASE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5000);
     let mut failures = Vec::new();
     for i in 0..n {
-        let seed = 5000 + i;
+        let seed = base + i;
         if let Err(e) = std::panic::catch_unwind(|| fe_run(&format!("fesweep{seed}"), seed, 150)) {
             failures.push(e.downcast_ref::<String>().cloned().unwrap_or_default());
         }
