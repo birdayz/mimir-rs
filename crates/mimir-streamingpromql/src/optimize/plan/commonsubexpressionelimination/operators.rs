@@ -168,7 +168,7 @@ pub fn clone_instant_data(
                 h: point
                     .h
                     .as_ref()
-                    .map(|histogram| std::sync::Arc::new((**histogram).clone())),
+                    .map(|histogram| std::sync::Arc::new((**histogram).copy())),
             });
         }
         return Ok(crate::types::data::InstantVectorSeriesData {

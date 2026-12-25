@@ -432,7 +432,7 @@ impl AvgAggregationGroup {
                 self.histograms[output_idx] = Some(if mutating_allowed {
                     h.clone()
                 } else {
-                    Arc::new((*h).clone())
+                    Arc::new(h.copy())
                 });
                 if mutating_allowed {
                     data.histograms[idx].h = None;
@@ -452,10 +452,10 @@ impl AvgAggregationGroup {
             let mut temporary = if mutating_allowed {
                 h
             } else if let Some(mut temp) = self.temporary_histogram.take() {
-                Arc::make_mut(&mut temp).clone_from(h.as_ref());
+                h.copy_to(Arc::make_mut(&mut temp));
                 temp
             } else {
-                Arc::new((*h).clone())
+                Arc::new(h.copy())
             };
             let q =
                 (self.group_series_counts[output_idx] - 1.0) / self.group_series_counts[output_idx];
@@ -1052,7 +1052,7 @@ impl SumAggregationGroup {
                 self.histogram_sums[output_idx] = Some(if mutating_allowed {
                     h.clone()
                 } else {
-                    Arc::new((*h).clone())
+                    Arc::new(h.copy())
                 });
                 if mutating_allowed {
                     data.histograms[idx].h = None;

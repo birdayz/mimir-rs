@@ -552,7 +552,7 @@ impl RangeVectorDuplicationBufferState {
                     let index = buffer.next_point(&self.tracker)?;
                     let dest = &mut buffer.points_mut()[index];
                     dest.t = point.t;
-                    dest.h = point.h.clone();
+                    dest.h = point.h.clone().map(crate::types::histogram::copy_shared);
                     last_t = Some(point.t);
                 }
             }
