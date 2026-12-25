@@ -167,80 +167,6 @@ pub(crate) fn unknown_method<S: tonic::server::NamedService>(path: &str) -> toni
     tonic::Status::unimplemented(format!("unknown method {method} for service {}", S::NAME))
 }
 
-#[cfg(test)]
-mod fallback_tests {
-    use super::*;
-    use crate::alertmanagerpb::alertmanager_server::AlertmanagerServer;
-    use crate::rulerpb::ruler_server::RulerServer;
-    use crate::schedulerpb::{
-        scheduler_for_frontend_server::SchedulerForFrontendServer,
-        scheduler_for_querier_server::SchedulerForQuerierServer,
-    };
-    use crate::storegatewaypb::store_gateway_server::StoreGatewayServer;
-
-    #[test]
-    fn validate_status_details_before_classifying_cancellation() {
-        let details = google_rpc::Status {
-            code: 1,
-            message: "embedded".into(),
-            details: vec![],
-        }
-        .encode_to_vec();
-        let matched =
-            tonic::Status::with_details(tonic::Code::Cancelled, "outer", details.clone().into());
-        assert!(is_canceled(Some(&matched)));
-        assert_eq!(error_to_status(Some(&matched)).unwrap().message, "embedded");
-        let mismatched =
-            tonic::Status::with_details(tonic::Code::Unavailable, "outer", details.into());
-        assert!(!is_canceled(Some(&mismatched)));
-        let actual = error_to_status(Some(&mismatched)).unwrap();
-        assert_eq!(actual.code, tonic::Code::Internal as i32);
-        assert!(actual
-            .message
-            .contains("grpc-status-details-bin mismatch: grpc-status=Unavailable"));
-    }
-
-    #[test]
-    fn raw_wire_status_survives_tonic_enum_mapping() {
-        for (raw_code, expected) in [(429, 429), (503, tonic::Code::Internal as i32)] {
-            let details = google_rpc::Status {
-                code: 429,
-                message: "rate limited".into(),
-                details: vec![],
-            };
-            let mut response = tonic::Status::with_details(
-                tonic::Code::Unknown,
-                "outer",
-                details.encode_to_vec().into(),
-            )
-            .into_http();
-            response
-                .headers_mut()
-                .insert(tonic::Status::GRPC_STATUS, raw_code.into());
-            let status = wire_error(response.headers()).unwrap();
-            assert_eq!(error_to_status_code(Some(&status)), expected);
-        }
-    }
-
-    #[test]
-    fn unknown_methods_have_go_diagnostics() {
-        fn check<S: tonic::server::NamedService>(name: &str) {
-            let res = unknown_method::<S>(&format!("/{name}/Example%25")).into_http();
-            let status = tonic::Status::from_header_map(res.headers()).unwrap();
-            assert_eq!(status.code(), tonic::Code::Unimplemented);
-            assert_eq!(
-                status.message(),
-                format!("unknown method Example%25 for service {name}")
-            );
-        }
-        check::<RulerServer<()>>("ruler.Ruler");
-        check::<AlertmanagerServer<()>>("alertmanagerpb.Alertmanager");
-        check::<StoreGatewayServer<()>>("gatewaypb.StoreGateway");
-        check::<SchedulerForQuerierServer<()>>("schedulerpb.SchedulerForQuerier");
-        check::<SchedulerForFrontendServer<()>>("schedulerpb.SchedulerForFrontend");
-    }
-}
-
 /// Error sentinel representing a canceled operation (analogous to `context.Canceled`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextCanceledError;
@@ -498,4 +424,78 @@ pub fn compose_tap_handles(handles: Vec<TapHandle>) -> TapHandle {
         }
         Ok(ctx)
     })
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::alertmanagerpb::alertmanager_server::AlertmanagerServer;
+    use crate::rulerpb::ruler_server::RulerServer;
+    use crate::schedulerpb::{
+        scheduler_for_frontend_server::SchedulerForFrontendServer,
+        scheduler_for_querier_server::SchedulerForQuerierServer,
+    };
+    use crate::storegatewaypb::store_gateway_server::StoreGatewayServer;
+
+    #[test]
+    fn validate_status_details_before_classifying_cancellation() {
+        let details = google_rpc::Status {
+            code: 1,
+            message: "embedded".into(),
+            details: vec![],
+        }
+        .encode_to_vec();
+        let matched =
+            tonic::Status::with_details(tonic::Code::Cancelled, "outer", details.clone().into());
+        assert!(is_canceled(Some(&matched)));
+        assert_eq!(error_to_status(Some(&matched)).unwrap().message, "embedded");
+        let mismatched =
+            tonic::Status::with_details(tonic::Code::Unavailable, "outer", details.into());
+        assert!(!is_canceled(Some(&mismatched)));
+        let actual = error_to_status(Some(&mismatched)).unwrap();
+        assert_eq!(actual.code, tonic::Code::Internal as i32);
+        assert!(actual
+            .message
+            .contains("grpc-status-details-bin mismatch: grpc-status=Unavailable"));
+    }
+
+    #[test]
+    fn raw_wire_status_survives_tonic_enum_mapping() {
+        for (raw_code, expected) in [(429, 429), (503, tonic::Code::Internal as i32)] {
+            let details = google_rpc::Status {
+                code: 429,
+                message: "rate limited".into(),
+                details: vec![],
+            };
+            let mut response = tonic::Status::with_details(
+                tonic::Code::Unknown,
+                "outer",
+                details.encode_to_vec().into(),
+            )
+            .into_http();
+            response
+                .headers_mut()
+                .insert(tonic::Status::GRPC_STATUS, raw_code.into());
+            let status = wire_error(response.headers()).unwrap();
+            assert_eq!(error_to_status_code(Some(&status)), expected);
+        }
+    }
+
+    #[test]
+    fn unknown_methods_have_go_diagnostics() {
+        fn check<S: tonic::server::NamedService>(name: &str) {
+            let res = unknown_method::<S>(&format!("/{name}/Example%25")).into_http();
+            let status = tonic::Status::from_header_map(res.headers()).unwrap();
+            assert_eq!(status.code(), tonic::Code::Unimplemented);
+            assert_eq!(
+                status.message(),
+                format!("unknown method Example%25 for service {name}")
+            );
+        }
+        check::<RulerServer<()>>("ruler.Ruler");
+        check::<AlertmanagerServer<()>>("alertmanagerpb.Alertmanager");
+        check::<StoreGatewayServer<()>>("gatewaypb.StoreGateway");
+        check::<SchedulerForQuerierServer<()>>("schedulerpb.SchedulerForQuerier");
+        check::<SchedulerForFrontendServer<()>>("schedulerpb.SchedulerForFrontend");
+    }
 }

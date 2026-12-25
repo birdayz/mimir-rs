@@ -192,7 +192,7 @@ async fn w17_lsh_01_semaphore_direct_wake_then_drop_passes_permit_to_next_waiter
     assert!(sem.try_acquire());
 
     let mut f1 = Box::pin(sem.acquire());
-    let mut f2 = Box::pin(sem.acquire());
+    let mut f2 = std::pin::pin!(sem.acquire());
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
 
@@ -275,6 +275,25 @@ async fn w17_lsh_02_dropped_grpc_push_holds_inflight_and_trips_breaker_when_bloc
     let push_cb = ing.circuit_breaker.push.as_ref().unwrap();
     push_cb.force_open();
     push_cb.force_close();
+
+    // The seed push itself exceeds the 40ms timeout on a slow machine.
+    let timeouts = || {
+        metric_value(
+            &reg,
+            "cortex_ingester_circuit_breaker_request_timeouts_total",
+            &[("request_type", "push")],
+        )
+        .unwrap_or(0.0)
+    };
+    let errors = || {
+        metric_value(
+            &reg,
+            "cortex_ingester_circuit_breaker_results_total",
+            &[("request_type", "push"), ("result", "error")],
+        )
+        .unwrap_or(0.0)
+    };
+    let (seed_timeouts, seed_errors) = (timeouts(), errors());
 
     let base_ts = now_ms();
     let db = ing.get_tsdb("t-w17").expect("tenant tsdb");
@@ -398,22 +417,8 @@ async fn w17_lsh_02_dropped_grpc_push_holds_inflight_and_trips_breaker_when_bloc
     }
 
     // W17-LSH-02 invariant 2: Push circuit breaker recorded both slow pushes as timeouts and opened!
-    assert_eq!(
-        metric_value(
-            &reg,
-            "cortex_ingester_circuit_breaker_request_timeouts_total",
-            &[("request_type", "push")],
-        ),
-        Some(2.0)
-    );
-    assert_eq!(
-        metric_value(
-            &reg,
-            "cortex_ingester_circuit_breaker_results_total",
-            &[("request_type", "push"), ("result", "error")],
-        ),
-        Some(2.0)
-    );
+    assert_eq!(timeouts() - seed_timeouts, 2.0);
+    assert_eq!(errors() - seed_errors, 2.0);
     assert_eq!(push_cb.state(), BreakerState::Open);
 
     // W17-LSH-02 invariant 3: Reactive limiter recorded the RTT samples instead of discarding them.
