@@ -2227,7 +2227,7 @@ impl Evaluator {
                     let mut annos = Annotations::new();
                     let result = vector_elem_binop(op, lhs, rhs, return_bool, &mut annos, pos)?;
                     warnings.merge(&annos);
-                    if let Some(mut result) = result {
+                    if let ElemBinop::Keep(mut result) = result {
                         if op.is_comparison_operator() && swap && !return_bool {
                             result.f = sample.f;
                             result.h = sample.h.clone();
@@ -2276,6 +2276,9 @@ impl Evaluator {
             if !s.floats.is_empty() || !s.histograms.is_empty() {
                 out.push(s);
             }
+        }
+        if self.start_timestamp != self.end_timestamp || !self.enable_delayed_name_removal {
+            out = merge_series_with_same_labelset(out)?;
         }
         self.finish_range_eval(original_num_samples, &out);
         Ok((Value::Matrix(out), warnings))
@@ -2523,6 +2526,7 @@ impl Evaluator {
         let mut matched_sigs_present = vec![false; num_sigs];
         let mut matched_sigs: Vec<HashSet<u64>> = vec![HashSet::new(); num_sigs];
         let mut out = Vec::new();
+        let mut last_err: Option<Result<Annotations, EngineError>> = None;
         let drop_metric_name = !self.enable_delayed_name_removal && return_bool;
 
         let do_bin_op = |ls: &Sample,
@@ -2531,11 +2535,25 @@ impl Evaluator {
                          matched_sigs_present: &mut [bool],
                          matched_sigs: &mut [HashSet<u64>],
                          out: &mut Vec<Sample>,
-                         warnings: &mut Annotations|
+                         last_err: &mut Option<Result<Annotations, EngineError>>|
          -> Result<(), EngineError> {
             let (lhs_value, rhs_value) = if swapped { (rs, ls) } else { (ls, rs) };
-            let maybe_sample =
-                vector_elem_binop(op, lhs_value, rhs_value, return_bool, warnings, pos)?;
+            let mut annos = Annotations::new();
+            let result =
+                match vector_elem_binop(op, lhs_value, rhs_value, return_bool, &mut annos, pos) {
+                    Err(err) => {
+                        *last_err = Some(Err(err));
+                        return Ok(());
+                    }
+                    Ok(ElemBinop::Failed(_)) => {
+                        *last_err = Some(Ok(annos));
+                        return Ok(());
+                    }
+                    Ok(result) => result,
+                };
+            if !annos.is_empty() {
+                *last_err = Some(Ok(annos));
+            }
             let metric = result_metric(&ls.metric, &rs.metric, op, matching, drop_metric_name);
             if one_to_one {
                 if matched_sigs_present[sig_ord] {
@@ -2551,7 +2569,7 @@ impl Evaluator {
                         .to_string(),
                 ));
             }
-            let Some(mut sample) = maybe_sample else {
+            let ElemBinop::Keep(mut sample) = result else {
                 return Ok(());
             };
             sample.metric = metric;
@@ -2570,7 +2588,7 @@ impl Evaluator {
                     &mut matched_sigs_present,
                     &mut matched_sigs,
                     &mut out,
-                    warnings,
+                    &mut last_err,
                 )?;
             } else if let Some(fill) = fill_rhs {
                 let rs = Sample {
@@ -2587,7 +2605,7 @@ impl Evaluator {
                     &mut matched_sigs_present,
                     &mut matched_sigs,
                     &mut out,
-                    warnings,
+                    &mut last_err,
                 )?;
             }
         }
@@ -2613,9 +2631,14 @@ impl Evaluator {
                     &mut matched_sigs_present,
                     &mut matched_sigs,
                     &mut out,
-                    warnings,
+                    &mut last_err,
                 )?;
             }
+        }
+        match last_err {
+            Some(Err(err)) => return Err(err),
+            Some(Ok(annos)) => warnings.merge(&annos),
+            None => {}
         }
         Ok(out)
     }
@@ -5062,6 +5085,14 @@ fn go_fmt_f(v: f64) -> String {
     }
 }
 
+/// The result of Go's `vectorElemBinop`: `Failed` has a non-nil `err`, and still carries a result
+/// if that is only a warning. `Drop` is `keep == false`.
+enum ElemBinop {
+    Keep(Sample),
+    Drop,
+    Failed(Option<Sample>),
+}
+
 fn vector_elem_binop(
     op: ItemType,
     lhs: &Sample,
@@ -5069,7 +5100,7 @@ fn vector_elem_binop(
     return_bool: bool,
     warnings: &mut Annotations,
     pos: PositionRange,
-) -> Result<Option<Sample>, EngineError> {
+) -> Result<ElemBinop, EngineError> {
     if lhs.h.is_some() && rhs.h.is_some() {
         let default_hist = FloatHistogram::default();
         let lh = lhs.h.as_ref().unwrap_or(&default_hist);
@@ -5094,7 +5125,7 @@ fn vector_elem_binop(
                                 },
                             ));
                         }
-                        if nhcb {
+                        if nhcb && !collision {
                             warnings.add(annotations::mismatched_custom_buckets_histograms_info(
                                 pos,
                                 if op == ItemType::Add {
@@ -5108,20 +5139,26 @@ fn vector_elem_binop(
                         if op == ItemType::Sub {
                             result.counter_reset_hint = CounterResetHint::GaugeType;
                         }
-                        Ok(Some(Sample {
+                        result.compact(0);
+                        let sample = Sample {
                             metric: lhs.metric.clone(),
                             t: lhs.t,
                             f: 0.0,
                             h: Some(result),
                             drop_name: lhs.drop_name,
-                        }))
+                        };
+                        Ok(if collision {
+                            ElemBinop::Failed(Some(sample))
+                        } else {
+                            ElemBinop::Keep(sample)
+                        })
                     }
                     Err(err) if err.kind == HistogramErrorKind::IncompatibleSchema => {
                         warnings.add(annotations::incompatible_bucket_layout_in_binop_warning(
                             &op.to_string(),
                             pos,
                         ));
-                        Ok(None)
+                        Ok(ElemBinop::Failed(None))
                     }
                     Err(err) => Err(EngineError::InvalidQuery(err.to_string())),
                 }
@@ -5142,13 +5179,13 @@ fn vector_elem_binop(
                     "histogram",
                     pos,
                 ));
-                Ok(None)
+                Ok(ElemBinop::Failed(None))
             }
             ItemType::Eqlc | ItemType::Neq => {
                 let eq = lh.prom_equals(rh);
                 let keep = if op == ItemType::Eqlc { eq } else { !eq };
                 if return_bool {
-                    Ok(Some(Sample {
+                    Ok(ElemBinop::Keep(Sample {
                         metric: lhs.metric.clone(),
                         t: lhs.t,
                         f: bool_to_float(keep),
@@ -5156,9 +5193,9 @@ fn vector_elem_binop(
                         drop_name: false,
                     }))
                 } else if keep {
-                    Ok(Some(lhs.clone()))
+                    Ok(ElemBinop::Keep(lhs.clone()))
                 } else {
-                    Ok(None)
+                    Ok(ElemBinop::Drop)
                 }
             }
             ItemType::Gtr | ItemType::Lss | ItemType::Gte | ItemType::Lte => {
@@ -5168,7 +5205,7 @@ fn vector_elem_binop(
                     "histogram",
                     pos,
                 ));
-                Ok(None)
+                Ok(ElemBinop::Failed(None))
             }
             _ => Err(EngineError::InvalidQuery(
                 "binary operator not supported for native histograms".to_string(),
@@ -5190,7 +5227,7 @@ fn vector_elem_binop(
                 },
                 pos,
             ));
-            return Ok(None);
+            return Ok(ElemBinop::Failed(None));
         }
         let histogram_lhs = lhs.h.is_some();
         let (hist, scalar) = if histogram_lhs {
@@ -5231,7 +5268,7 @@ fn vector_elem_binop(
             };
             result.h = Some(h);
             result.f = 0.0;
-            return Ok(Some(result));
+            return Ok(ElemBinop::Keep(result));
         }
         warnings.add(annotations::incompatible_types_in_binop_info(
             if histogram_lhs { "histogram" } else { "float" },
@@ -5239,7 +5276,7 @@ fn vector_elem_binop(
             if histogram_lhs { "float" } else { "histogram" },
             pos,
         ));
-        Ok(None)
+        Ok(ElemBinop::Failed(None))
     } else {
         if matches!(op, ItemType::TrimUpper | ItemType::TrimLower) {
             warnings.add(annotations::incompatible_types_in_binop_info(
@@ -5248,14 +5285,14 @@ fn vector_elem_binop(
                 "float",
                 pos,
             ));
-            return Ok(None);
+            return Ok(ElemBinop::Failed(None));
         }
         let l = lhs.f;
         let r = rhs.f;
         if op.is_comparison_operator() {
             let keep = compare(op, l, r);
             if return_bool {
-                Ok(Some(Sample {
+                Ok(ElemBinop::Keep(Sample {
                     metric: lhs.metric.clone(),
                     t: lhs.t,
                     f: bool_to_float(keep),
@@ -5263,12 +5300,12 @@ fn vector_elem_binop(
                     drop_name: false,
                 }))
             } else if keep {
-                Ok(Some(lhs.clone()))
+                Ok(ElemBinop::Keep(lhs.clone()))
             } else {
-                Ok(None)
+                Ok(ElemBinop::Drop)
             }
         } else {
-            Ok(Some(Sample {
+            Ok(ElemBinop::Keep(Sample {
                 metric: lhs.metric.clone(),
                 t: lhs.t,
                 f: scalar_binop(op, l, r),
@@ -6580,14 +6617,19 @@ pub fn vector_elem_binop_public(
     return_bool: bool,
     warnings: &mut Annotations,
 ) -> Result<Option<Sample>, EngineError> {
-    vector_elem_binop(
+    let result = vector_elem_binop(
         op,
         lhs,
         rhs,
         return_bool,
         warnings,
         PositionRange::default(),
-    )
+    )?;
+    Ok(match result {
+        ElemBinop::Keep(sample) => Some(sample),
+        ElemBinop::Failed(sample) => sample,
+        ElemBinop::Drop => None,
+    })
 }
 
 pub fn subquery_time_range(

@@ -255,6 +255,65 @@ fn at_modifier_inside_a_subquery_with_at_uses_the_offset_of_the_whole_path() {
 }
 
 #[test]
+fn histogram_subtraction_compacts_empty_buckets() {
+    let h = hist(4.0, CounterResetHint::UnknownCounterReset, vec![1.0, 3.0]);
+    let res = instant(vec![hist_series("h", &[], h, 0)], "h - h", 0);
+    match res.value.unwrap() {
+        Value::Vector(v) => {
+            let h = v[0].h.as_ref().unwrap();
+            assert!(h.positive_buckets.is_empty() && h.positive_spans.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn histogram_binop_with_colliding_reset_hints_drops_the_sample() {
+    let s = vec![
+        hist_series(
+            "a",
+            &[],
+            hist(4.0, CounterResetHint::CounterReset, vec![1.0, 3.0]),
+            0,
+        ),
+        hist_series(
+            "b",
+            &[],
+            hist(6.0, CounterResetHint::NotCounterReset, vec![2.0, 4.0]),
+            0,
+        ),
+    ];
+    let mut res = instant(s, "a + b", 0);
+    let (warnings, _) = res.warnings.as_strings("a + b", 0, 0);
+    assert_eq!(
+        warnings,
+        vec!["PromQL warning: conflicting counter resets during histogram addition (1:1)"]
+    );
+    assert!(vector(res).is_empty());
+}
+
+#[test]
+fn failed_vector_binop_skips_the_match_checks_and_reports_only_the_last_error() {
+    let h = || hist(4.0, CounterResetHint::UnknownCounterReset, vec![1.0, 3.0]);
+    let s = vec![
+        series("f", &[("i", "1"), ("j", "a")], &[(0, 1.0)]),
+        series("f", &[("i", "2"), ("j", "a")], &[(0, 1.0)]),
+        hist_series("f", &[("i", "3"), ("j", "b")], h(), 0),
+        hist_series("h", &[("j", "a")], h(), 0),
+        series("h", &[("j", "b")], &[(0, 1.0)]),
+    ];
+    let mut res = instant(s, "f + on(j) h", 0);
+    let (_, infos) = res.warnings.as_strings("f + on(j) h", 0, 0);
+    assert_eq!(
+        infos,
+        vec![
+            r#"PromQL info: incompatible sample types encountered for binary operator "+": histogram + float (1:1)"#
+        ]
+    );
+    assert!(vector(res).is_empty());
+}
+
+#[test]
 fn syntax_error_inside_an_aggregation_names_the_aggregation() {
     let q = Arc::new(StaticSeries::new(Vec::new()));
     let err = engine()
