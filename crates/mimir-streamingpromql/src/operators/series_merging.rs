@@ -1,11 +1,10 @@
 //! Ported from github.com/grafana/mimir/pkg/streamingpromql/operators/series_merging.go.
 
-use std::sync::Arc;
-
-use mimir_proto::client::streaming::MemoryConsumptionTracker;
+use mimir_common::gosort;
+use mimir_proto::client::streaming::{LimitError, MemoryConsumptionTracker};
 
 use crate::types::{
-    pool::{get_fpoint_slice, get_hpoint_slice},
+    pool::{get_fpoint_slice, get_hpoint_slice, put_fpoint_slice, put_hpoint_slice},
     Error, FPoint, HPoint, InstantVectorSeriesData,
 };
 
@@ -17,7 +16,6 @@ pub struct MergeConflict {
     pub timestamp: i64,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn merge_series(
     mut data: Vec<InstantVectorSeriesData>,
     mut source_series_indices: Vec<usize>,
@@ -30,305 +28,216 @@ pub fn merge_series(
         return Ok((InstantVectorSeriesData::default(), None));
     }
 
-    let (floats, conflict) = merge_floats(&mut data, &mut source_series_indices, tracker)?;
-    if let Some(conflict) = conflict {
-        return Ok((InstantVectorSeriesData::default(), Some(conflict)));
+    let merged = merge_all(&mut data, &mut source_series_indices, tracker);
+    for series in &mut data {
+        put_fpoint_slice(&mut series.floats, tracker);
+        put_hpoint_slice(&mut series.histograms, tracker);
+    }
+    merged
+}
+
+fn merge_all(
+    data: &mut [InstantVectorSeriesData],
+    source_series_indices: &mut [usize],
+    tracker: &MemoryConsumptionTracker,
+) -> Result<(InstantVectorSeriesData, Option<MergeConflict>), Error> {
+    let mut merged = InstantVectorSeriesData::default();
+
+    let conflict = merge_one_side::<FPoint>(data, source_series_indices, &mut merged, tracker)?;
+    if conflict.is_some() {
+        return Ok((InstantVectorSeriesData::default(), conflict));
     }
 
-    let (histograms, conflict) = merge_histograms(&mut data, &mut source_series_indices, tracker)?;
-    if let Some(conflict) = conflict {
-        return Ok((InstantVectorSeriesData::default(), Some(conflict)));
-    }
-
-    let mut float_idx = 0;
-    let mut histogram_idx = 0;
-    while float_idx < floats.len() && histogram_idx < histograms.len() {
-        if floats[float_idx].t == histograms[histogram_idx].t {
-            return Ok((
-                InstantVectorSeriesData::default(),
-                Some(MergeConflict {
-                    first_conflicting_series_index: source_series_indices
-                        .first()
-                        .copied()
-                        .unwrap_or(0),
-                    second_conflicting_series_index: None,
-                    description: "both float and histogram samples".to_string(),
-                    timestamp: floats[float_idx].t,
-                }),
-            ));
+    let conflict = match merge_one_side::<HPoint>(data, source_series_indices, &mut merged, tracker)
+    {
+        Ok(None) => find_mixed_conflict(&merged, source_series_indices),
+        Ok(conflict) => conflict,
+        Err(err) => {
+            put_fpoint_slice(&mut merged.floats, tracker);
+            return Err(err.into());
         }
-        if floats[float_idx].t < histograms[histogram_idx].t {
+    };
+    if conflict.is_some() {
+        put_fpoint_slice(&mut merged.floats, tracker);
+        put_hpoint_slice(&mut merged.histograms, tracker);
+        return Ok((InstantVectorSeriesData::default(), conflict));
+    }
+
+    Ok((merged, None))
+}
+
+fn find_mixed_conflict(
+    merged: &InstantVectorSeriesData,
+    source_series_indices: &[usize],
+) -> Option<MergeConflict> {
+    let (floats, histograms) = (&merged.floats, &merged.histograms);
+    let (mut float_idx, mut histogram_idx) = (0, 0);
+    while float_idx < floats.len() && histogram_idx < histograms.len() {
+        let (float_t, histogram_t) = (floats[float_idx].t, histograms[histogram_idx].t);
+        if float_t == histogram_t {
+            return Some(MergeConflict {
+                first_conflicting_series_index: source_series_indices[0],
+                second_conflicting_series_index: None,
+                description: "both float and histogram samples".to_string(),
+                timestamp: float_t,
+            });
+        }
+        if float_t < histogram_t {
             float_idx += 1;
         } else {
             histogram_idx += 1;
         }
     }
-
-    Ok((InstantVectorSeriesData { floats, histograms }, None))
+    None
 }
 
-fn sort_side<F>(
+trait Point: Sized {
+    fn t(&self) -> i64;
+    fn points(series: &InstantVectorSeriesData) -> &Vec<Self>;
+    fn points_mut(series: &mut InstantVectorSeriesData) -> &mut Vec<Self>;
+    fn get_slice(len: usize, tracker: &MemoryConsumptionTracker) -> Result<Vec<Self>, LimitError>;
+    fn put_slice(slice: &mut Vec<Self>, tracker: &MemoryConsumptionTracker);
+}
+
+impl Point for FPoint {
+    fn t(&self) -> i64 {
+        self.t
+    }
+    fn points(series: &InstantVectorSeriesData) -> &Vec<Self> {
+        &series.floats
+    }
+    fn points_mut(series: &mut InstantVectorSeriesData) -> &mut Vec<Self> {
+        &mut series.floats
+    }
+    fn get_slice(len: usize, tracker: &MemoryConsumptionTracker) -> Result<Vec<Self>, LimitError> {
+        get_fpoint_slice(len, tracker)
+    }
+    fn put_slice(slice: &mut Vec<Self>, tracker: &MemoryConsumptionTracker) {
+        put_fpoint_slice(slice, tracker);
+    }
+}
+
+impl Point for HPoint {
+    fn t(&self) -> i64 {
+        self.t
+    }
+    fn points(series: &InstantVectorSeriesData) -> &Vec<Self> {
+        &series.histograms
+    }
+    fn points_mut(series: &mut InstantVectorSeriesData) -> &mut Vec<Self> {
+        &mut series.histograms
+    }
+    fn get_slice(len: usize, tracker: &MemoryConsumptionTracker) -> Result<Vec<Self>, LimitError> {
+        get_hpoint_slice(len, tracker)
+    }
+    fn put_slice(slice: &mut Vec<Self>, tracker: &MemoryConsumptionTracker) {
+        put_hpoint_slice(slice, tracker);
+    }
+}
+
+struct SideSorter<'a, P> {
+    data: &'a mut [InstantVectorSeriesData],
+    source_series_indices: &'a mut [usize],
+    point: std::marker::PhantomData<P>,
+}
+
+impl<P: Point> gosort::Interface for SideSorter<'_, P> {
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+    fn less(&self, i: usize, j: usize) -> bool {
+        match (
+            P::points(&self.data[i]).first(),
+            P::points(&self.data[j]).first(),
+        ) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => a.t() < b.t(),
+        }
+    }
+    fn swap(&mut self, i: usize, j: usize) {
+        self.data.swap(i, j);
+        self.source_series_indices.swap(i, j);
+    }
+}
+
+fn merge_one_side<P: Point>(
     data: &mut [InstantVectorSeriesData],
     source_series_indices: &mut [usize],
-    first_timestamp: F,
-) where
-    F: Fn(&InstantVectorSeriesData) -> Option<i64>,
-{
-    let mut pairs: Vec<_> = data
+    merged: &mut InstantVectorSeriesData,
+    tracker: &MemoryConsumptionTracker,
+) -> Result<Option<MergeConflict>, LimitError> {
+    // Ties decide which series a conflict names, so this must be Go's (unstable) sort.Sort order.
+    gosort::sort(&mut SideSorter::<P> {
+        data: &mut *data,
+        source_series_indices: &mut *source_series_indices,
+        point: std::marker::PhantomData,
+    });
+
+    let mut remaining = data
+        .iter()
+        .take_while(|series| !P::points(series).is_empty())
+        .count();
+    if remaining == 0 {
+        return Ok(None);
+    }
+    if remaining == 1 {
+        *P::points_mut(merged) = std::mem::take(P::points_mut(&mut data[0]));
+        return Ok(None);
+    }
+
+    let data = &mut data[..remaining];
+    let merged_size = data.iter().map(|series| P::points(series).len()).sum();
+    let have_overlaps = data.windows(2).any(|pair| {
+        P::points(&pair[0]).last().map(Point::t) >= P::points(&pair[1]).first().map(Point::t)
+    });
+
+    let mut output = P::get_slice(merged_size, tracker)?;
+    if !have_overlaps {
+        for series in data.iter_mut() {
+            output.append(P::points_mut(series));
+        }
+        *P::points_mut(merged) = output;
+        return Ok(None);
+    }
+
+    let mut sources: Vec<_> = data
         .iter_mut()
-        .map(std::mem::take)
-        .zip(source_series_indices.iter().copied())
+        .map(|series| P::points_mut(series).drain(..))
         .collect();
-    pairs.sort_by(
-        |a, b| match (first_timestamp(&a.0), first_timestamp(&b.0)) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (Some(a_t), Some(b_t)) => a_t.cmp(&b_t),
-        },
-    );
-    for (idx, (series, source_idx)) in pairs.into_iter().enumerate() {
-        data[idx] = series;
-        source_series_indices[idx] = source_idx;
-    }
-}
-
-fn merge_floats(
-    data: &mut [InstantVectorSeriesData],
-    source_series_indices: &mut [usize],
-    tracker: &MemoryConsumptionTracker,
-) -> Result<(Vec<FPoint>, Option<MergeConflict>), Error> {
-    if data.len() == 1 {
-        return Ok((std::mem::take(&mut data[0].floats), None));
-    }
-    if data.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-
-    sort_side(data, source_series_indices, |series| {
-        series.floats.first().map(|point| point.t)
-    });
-
-    if data[0].floats.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-
-    let mut merged_size = data[0].floats.len();
-    let mut remaining_series_with_floats = 1;
-    let mut have_overlaps = false;
-
-    for idx in 0..data.len() - 1 {
-        if data[idx + 1].floats.is_empty() {
-            continue;
-        }
-        merged_size += data[idx + 1].floats.len();
-        remaining_series_with_floats += 1;
-        if data[idx].floats.last().map(|p| p.t).unwrap_or(i64::MIN)
-            >= data[idx + 1]
-                .floats
-                .first()
-                .map(|p| p.t)
-                .unwrap_or(i64::MAX)
-        {
-            have_overlaps = true;
-        }
-    }
-
-    if remaining_series_with_floats == 1 {
-        return Ok((std::mem::take(&mut data[0].floats), None));
-    }
-
-    let mut output = get_fpoint_slice(merged_size, tracker)?;
-    if !have_overlaps {
-        for series in data.iter() {
-            output.extend_from_slice(&series.floats);
-        }
-        return Ok((output, None));
-    }
-
-    loop {
-        if remaining_series_with_floats == 1 {
-            for series in data.iter() {
-                if !series.floats.is_empty() {
-                    output.extend_from_slice(&series.floats);
-                    return Ok((output, None));
-                }
-            }
-        }
-
+    while remaining > 1 {
         let mut next_t = i64::MAX;
-        let mut source_series_index_in_data = None;
-        for (series_index_in_data, series) in data.iter().enumerate() {
-            let Some(next_point) = series.floats.first() else {
+        let mut next_source = None;
+        for (idx, source) in sources.iter().enumerate() {
+            let Some(point) = source.as_slice().first() else {
                 continue;
             };
-            if next_point.t == next_t {
-                let first = source_series_index_in_data
-                    .and_then(|idx| source_series_indices.get(idx).copied())
-                    .unwrap_or(0);
-                let second = source_series_indices
-                    .get(series_index_in_data)
-                    .copied()
-                    .unwrap_or(0);
-                return Ok((
-                    Vec::new(),
-                    Some(MergeConflict {
-                        first_conflicting_series_index: first,
-                        second_conflicting_series_index: Some(second),
-                        description: "duplicate series".to_string(),
-                        timestamp: next_t,
-                    }),
-                ));
+            if let Some(first) = next_source.filter(|_| point.t() == next_t) {
+                P::put_slice(&mut output, tracker);
+                let first: usize = first;
+                return Ok(Some(MergeConflict {
+                    first_conflicting_series_index: source_series_indices[first],
+                    second_conflicting_series_index: Some(source_series_indices[idx]),
+                    description: "duplicate series".to_string(),
+                    timestamp: next_t,
+                }));
             }
-            if next_point.t < next_t {
-                next_t = next_point.t;
-                source_series_index_in_data = Some(series_index_in_data);
+            if point.t() < next_t {
+                next_t = point.t();
+                next_source = Some(idx);
             }
         }
-
-        let Some(chosen) = source_series_index_in_data else {
-            return Ok((output, None));
+        let Some(source) = next_source.map(|idx| &mut sources[idx]) else {
+            break;
         };
-        if data[chosen].floats.is_empty() {
-            return Ok((output, None));
-        }
-        output.push(data[chosen].floats[0]);
-        data[chosen].floats.remove(0);
-        if data[chosen].floats.is_empty() {
-            remaining_series_with_floats -= 1;
+        output.extend(source.next());
+        if source.as_slice().is_empty() {
+            remaining -= 1;
         }
     }
-}
-
-fn clear_histograms(data: &mut [InstantVectorSeriesData]) {
-    for point in data
-        .iter_mut()
-        .flat_map(|series| series.histograms.iter_mut())
-    {
-        point.h = None;
+    for source in sources {
+        output.extend(source);
     }
-}
-
-fn merge_histograms(
-    data: &mut [InstantVectorSeriesData],
-    source_series_indices: &mut [usize],
-    tracker: &MemoryConsumptionTracker,
-) -> Result<(Vec<HPoint>, Option<MergeConflict>), Error> {
-    if data.len() == 1 {
-        return Ok((std::mem::take(&mut data[0].histograms), None));
-    }
-    if data.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-
-    sort_side(data, source_series_indices, |series| {
-        series.histograms.first().map(|point| point.t)
-    });
-
-    if data[0].histograms.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-
-    let mut merged_size = data[0].histograms.len();
-    let mut remaining_series_with_histograms = 1;
-    let mut have_overlaps = false;
-
-    for idx in 0..data.len() - 1 {
-        if data[idx + 1].histograms.is_empty() {
-            continue;
-        }
-        merged_size += data[idx + 1].histograms.len();
-        remaining_series_with_histograms += 1;
-        if data[idx].histograms.last().map(|p| p.t).unwrap_or(i64::MIN)
-            >= data[idx + 1]
-                .histograms
-                .first()
-                .map(|p| p.t)
-                .unwrap_or(i64::MAX)
-        {
-            have_overlaps = true;
-        }
-    }
-
-    if remaining_series_with_histograms == 1 {
-        let result = std::mem::take(&mut data[0].histograms);
-        clear_histograms(data);
-        return Ok((result, None));
-    }
-
-    let mut output = get_hpoint_slice(merged_size, tracker)?;
-    if !have_overlaps {
-        for series in data.iter() {
-            for point in &series.histograms {
-                output.push(HPoint {
-                    t: point.t,
-                    h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
-                });
-            }
-        }
-        clear_histograms(data);
-        return Ok((output, None));
-    }
-
-    loop {
-        if remaining_series_with_histograms == 1 {
-            for series in data.iter() {
-                if !series.histograms.is_empty() {
-                    for point in &series.histograms {
-                        output.push(HPoint {
-                            t: point.t,
-                            h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
-                        });
-                    }
-                    clear_histograms(data);
-                    return Ok((output, None));
-                }
-            }
-        }
-
-        let mut next_t = i64::MAX;
-        let mut source_series_index_in_data = None;
-        for (series_index_in_data, series) in data.iter().enumerate() {
-            let Some(next_point) = series.histograms.first() else {
-                continue;
-            };
-            if next_point.t == next_t {
-                let first = source_series_index_in_data
-                    .and_then(|idx| source_series_indices.get(idx).copied())
-                    .unwrap_or(0);
-                let second = source_series_indices
-                    .get(series_index_in_data)
-                    .copied()
-                    .unwrap_or(0);
-                return Ok((
-                    Vec::new(),
-                    Some(MergeConflict {
-                        first_conflicting_series_index: first,
-                        second_conflicting_series_index: Some(second),
-                        description: "duplicate series".to_string(),
-                        timestamp: next_t,
-                    }),
-                ));
-            }
-            if next_point.t < next_t {
-                next_t = next_point.t;
-                source_series_index_in_data = Some(series_index_in_data);
-            }
-        }
-
-        let Some(chosen) = source_series_index_in_data else {
-            return Ok((output, None));
-        };
-        if data[chosen].histograms.is_empty() {
-            return Ok((output, None));
-        }
-        let point = data[chosen].histograms.remove(0);
-        output.push(HPoint {
-            t: point.t,
-            h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
-        });
-        if data[chosen].histograms.is_empty() {
-            remaining_series_with_histograms -= 1;
-        }
-    }
+    *P::points_mut(merged) = output;
+    Ok(None)
 }
