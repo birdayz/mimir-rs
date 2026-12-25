@@ -177,6 +177,24 @@ fn timestamp_of_a_step_invariant_selector_is_the_sample_timestamp() {
 }
 
 #[test]
+fn timestamp_of_a_sorted_selector_is_its_value_in_a_range_of_one_step() {
+    let first = |expr: &str, end: i64| {
+        let result = range(three_instances(), expr, end);
+        assert_eq!(None, result.error);
+        let Value::Matrix(series) = result.value else {
+            panic!("expected a matrix");
+        };
+        assert_eq!(3, series.len());
+        series[2].floats[0].f
+    };
+    let sorted = r#"timestamp(sort_by_label(sort_by_label_desc(c, "job"), "inst"))"#;
+    assert_eq!(3.0, first(sorted, 0));
+    assert_eq!(0.0, first(sorted, 60_000));
+    assert_eq!(0.0, first(r#"timestamp(sort_by_label(-c, "inst"))"#, 0));
+    assert_eq!(0.0, first("timestamp(c)", 0));
+}
+
+#[test]
 fn an_operand_annotation_replaces_the_same_annotation_of_its_operator() {
     let result = instant(
         three_instances(),

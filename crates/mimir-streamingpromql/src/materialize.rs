@@ -939,6 +939,27 @@ fn vector_matching(
     })
 }
 
+/// Whether Go's operator for `node` is an InstantVectorSelector. sort_by_label() over a range with a
+/// single point in time returns the operator of its argument.
+fn materializes_to_vector_selector(node: &dyn Node, time_range: QueryTimeRange) -> bool {
+    use crate::operators::functions::Function;
+    if node.as_any().is::<VectorSelector>() {
+        return true;
+    }
+    let Some(call) = node.as_any().downcast_ref::<FunctionCall>() else {
+        return false;
+    };
+    matches!(
+        Function::from_i32(call.details.function),
+        Some(Function::SortByLabel | Function::SortByLabelDesc)
+    ) && !time_range.is_instant
+        && time_range.start_t >= time_range.end_t
+        && call
+            .args
+            .first()
+            .is_some_and(|arg| materializes_to_vector_selector(arg.as_ref(), time_range))
+}
+
 fn materialize_function(
     node: &FunctionCall,
     time_range: QueryTimeRange,
@@ -1007,9 +1028,7 @@ fn materialize_function(
         absent_labels,
         direct_vector_selector: function == crate::operators::functions::Function::Timestamp
             && node.args.len() == 1
-            && node.args[0]
-                .as_any()
-                .is::<crate::planning::core::VectorSelector>(),
+            && materializes_to_vector_selector(node.args[0].as_ref(), time_range),
     };
     match metadata.operator_factory.create(args, factory_ctx)? {
         FunctionOperator::Instant(op) => Ok(MaterializedOperator::Instant(op)),
