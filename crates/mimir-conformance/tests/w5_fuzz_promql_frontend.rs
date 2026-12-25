@@ -3164,6 +3164,12 @@ const MQE_REGRESSION_QUERIES: &[&str] = &[
     "hi - h",
     "h @ 123.456 + h",
     "histogram_quantile(-1, h offset 1m - h)",
+    // timestamp() of a sorted selector returns the values in a range of one step.
+    "timestamp(sort_by_label(c, \"inst\"))",
+    "timestamp(sort_by_label_desc(sort_by_label(h, \"job\"), \"inst\"))",
+    "timestamp(sort_by_label(-c, \"inst\"))",
+    "timestamp(sort(c))",
+    "last_over_time(timestamp(sort_by_label(c, \"inst\"))[30s:1m])",
     // Histograms without buckets, with NaN counts, or with a NaN zero bucket.
     "nhcb * NaN",
     "info(nhcb * NaN, {__name__=\"build_info\"})",
@@ -3535,6 +3541,7 @@ fn regression_cases(exprs: &[&str]) -> Vec<Q> {
         (300_000, 300_000, true),
         (720_000, 720_000, true),
         (0, 300_000, false),
+        (300_000, 300_000, false),
     ];
     exprs
         .iter()
