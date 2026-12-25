@@ -3460,6 +3460,9 @@ const CLASSIC_REGRESSION_QUERIES: &[&str] = &[
     "topk((time() - 60) * 1e20, g)",
     // Warnings of an instant query whose series only collide once their names are dropped.
     "histogram_quantiles(h, \"q\", -1, -1) or g",
+    // A counter that starts below zero is not extrapolated to zero.
+    "rate((h * (time() - 150))[5m:1m])",
+    "increase((hi * (time() - 150))[5m:1m])",
     // A histogram series and a float series that collide once their names are dropped.
     "-(sum by (__name__, job) (h) or on(__name__) sum by (__name__, job) (g))",
     "-(sum by (__name__, job) (g) or on(__name__) sum by (__name__, job) (h))",

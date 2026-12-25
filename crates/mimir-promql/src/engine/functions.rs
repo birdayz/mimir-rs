@@ -1751,7 +1751,10 @@ fn extrapolated_rate(
             if result_float > 0.0 && !samples.floats.is_empty() && samples.floats[0].f >= 0.0 {
                 duration_to_zero = sampled_interval * (samples.floats[0].f / result_float);
             } else if let Some(h) = &result_histogram {
-                if h.count > 0.0 && !samples.histograms.is_empty() {
+                if h.count > 0.0
+                    && !samples.histograms.is_empty()
+                    && samples.histograms[0].h.count >= 0.0
+                {
                     duration_to_zero = sampled_interval * (samples.histograms[0].h.count / h.count);
                 }
             }
