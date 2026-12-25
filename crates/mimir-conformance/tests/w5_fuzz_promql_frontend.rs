@@ -981,15 +981,15 @@ fn rust_prom_result(q: &Q, series: &[GenSeries]) -> XResult {
     };
     let result = query.exec();
     query.close();
+    let mut warnings = result.warnings;
+    let (warn, info) = warnings.as_strings(&q.expr, 0, 0);
+    out.warnings = warn;
+    out.infos = info;
     if let Some(error) = result.error {
         out.kind = "error".into();
         out.error = error.to_string();
         return out;
     }
-    let mut warnings = result.warnings;
-    let (warn, info) = warnings.as_strings(&q.expr, 0, 0);
-    out.warnings = warn;
-    out.infos = info;
     match result.value {
         Some(mimir_promql::engine::Value::Vector(samples)) => {
             out.kind = "vector".into();
@@ -1403,7 +1403,7 @@ fn run_differential_on(
             .iter()
             .map(|(engine, results)| (*engine, canonicalise(results[i].clone(), keep)))
             .collect();
-        if go[0].1 == go[1].1 {
+        if go.get(1).is_some_and(|second| second.1 == go[0].1) {
             tally.go_engines_agree += 1;
             if go[0].1.kind == "error" {
                 tally.go_both_error += 1;
@@ -2644,9 +2644,68 @@ fn mqe_info_regression_queries_match_go() {
     assert_no_failures(&tally);
 }
 
+/// Queries on which the classic engine once differed from Go, grouped by cause.
+const CLASSIC_REGRESSION_QUERIES: &[&str] = &[
+    // Operators without a scalar form.
+    "5 </ 5",
+    "g + (scalar(g) >/ 1)",
+    // The second quantile sees the classic buckets as the first one left them.
+    "histogram_quantiles(hb_bucket or label_replace(hb_bucket, \"le\", \"1.0\", \"le\", \"1\"), \"q\", 0.1, 0.9)",
+    // The info about repaired buckets, and how often Go counts it.
+    "histogram_quantile(0.9, -hb_bucket)",
+    "histogram_quantiles(-hb_bucket / 1000, \"q\", 0.1, 0.9)",
+    // Numbers in warnings and errors.
+    "quantile(1000000, g)",
+    "quantile(-0.00001, g)",
+    "topk(1e30, g)",
+    // info() merges the steps of a series, keeps labels the series already has, and names info
+    // series with histogram samples.
+    "last_over_time(info(requests_total)[2m:30s])",
+    "last_over_time(info(build_info{job=\"a\"}, {version=\"2.0\"})[1m:30s])",
+    "info(label_replace(requests_total, \"version\", \"x\", \"\", \"\"))",
+    "info(requests_total, {__name__=~\"target_info|latency\"})",
+    // timestamp() of several metrics.
+    "timestamp({__name__=~\"g|c\"})",
+    // The extremes of an aggregation parameter that is NaN at some steps.
+    "quantile(scalar(sum(sparse)) / 10, g)",
+    "quantile(scalar(sum(sparse)) / -10, g)",
+    "limit_ratio(scalar(count(g)) / 4, g)",
+    "topk(-1e30, g)",
+    // Warnings of an instant query whose series only collide once their names are dropped.
+    "histogram_quantiles(h, \"q\", -1, -1) or g",
+    // Dropping the metric name of a series that has a label without a name.
+    "histogram_quantiles(h, \"\", 0.5, 0.9)",
+    "-histogram_quantiles(h, \"\", 0.5)",
+    "start_timestamp(histogram_quantiles(h, \"\", 0.5))",
+    // Copies of histograms with custom buckets have no zero bucket.
+    "-(nhcb * Inf)",
+    "irate((nhcb * Inf)[2m:30s])",
+];
+
+#[test]
+fn classic_regression_queries_match_go() {
+    oracle_bin_ready();
+    let mut tally = Tally::default();
+    let queries = regression_cases(CLASSIC_REGRESSION_QUERIES);
+    let mut rng = Rng::new(0xC1A5);
+    for d in 0..3 {
+        let mut series = gen_dataset(&mut rng);
+        series.extend(gen_extended_series(&mut rng));
+        let label = format!("classic-regression[ds{d}]");
+        run_differential_on(&["prometheus"], &label, &series, &queries, &mut tally);
+    }
+    assert_eq!(3 * queries.len(), tally.cases);
+    assert_no_failures(&tally);
+}
+
 #[test]
 fn fuzz_mqe_extended_syntax_vs_go() {
     run_fuzz_on(&MQE_ENGINES, true, "extended", 0xE87, 4, 80);
+}
+
+#[test]
+fn fuzz_classic_extended_syntax_vs_go() {
+    run_fuzz_on(&["prometheus"], true, "classic-extended", 0xE87, 4, 80);
 }
 
 #[test]
@@ -2669,6 +2728,7 @@ fn fuzz_promql_exploratory_sweep() {
     let extended = std::env::var("W5_SWEEP_EXTENDED").is_ok_and(|v| v == "1");
     let engines: &[&str] = match std::env::var("W5_SWEEP_ENGINES").as_deref() {
         Ok("mqe") => &MQE_ENGINES,
+        Ok("prometheus") => &["prometheus"],
         _ => &ALL_ENGINES,
     };
     let mut failures = Vec::new();
