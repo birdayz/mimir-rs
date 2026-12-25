@@ -2412,11 +2412,10 @@ impl Evaluator {
                         metric: output_metric.clone(),
                         floats: Vec::new(),
                         histograms: Vec::new(),
-                        drop_name: false,
+                        drop_name: sample.drop_name,
                     });
                     result.len() - 1
                 });
-                result[idx].drop_name |= sample.drop_name;
                 if let Some(h) = sample.h {
                     result[idx].histograms.push(HPoint { t: ts, h });
                 } else {
@@ -3111,7 +3110,6 @@ impl Evaluator {
             if !group.seen {
                 continue;
             }
-            result[i].drop_name |= group.drop_name;
             match op {
                 ItemType::Avg => {
                     if group.has_float && group.has_histogram {
@@ -3215,6 +3213,13 @@ impl Evaluator {
                     pos,
                     HistogramOperation::Aggregation,
                 ));
+            }
+        }
+        for (series, group) in result.iter_mut().zip(&groups) {
+            if series.floats.last().is_some_and(|p| p.t == ts)
+                || series.histograms.last().is_some_and(|p| p.t == ts)
+            {
+                series.drop_name = group.drop_name;
             }
         }
         Ok(())
@@ -3919,7 +3924,6 @@ impl Evaluator {
                         } else {
                             series.floats.push(FPoint { t: ts, f: s.f });
                         }
-                        series.drop_name |= s.drop_name;
                         found = true;
                         break;
                     }
