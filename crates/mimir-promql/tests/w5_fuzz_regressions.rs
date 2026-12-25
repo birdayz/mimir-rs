@@ -314,6 +314,26 @@ fn failed_vector_binop_skips_the_match_checks_and_reports_only_the_last_error() 
 }
 
 #[test]
+fn histogram_sum_keeps_the_buckets_below_an_equality_comparison() {
+    // The reset at 60s is visible only in the buckets: count and sum both grow, and the gauge
+    // hint stops the stats iterator from detecting it before it drops the buckets.
+    let pts = vec![(0, vec![5.0, 1.0]), (60_000, vec![1.0, 6.0])]
+        .into_iter()
+        .map(|(t, b)| StorageSample {
+            t,
+            st: 0,
+            f: 0.0,
+            h: None,
+            fh: Some(hist(b.iter().sum(), CounterResetHint::GaugeType, b)),
+        })
+        .collect();
+    let s: Vec<Box<dyn StorageSeriesTrait>> =
+        vec![Box::new(StorageSeries::new(labels("h", &[]), pts))];
+    let v = vector(instant(s, "histogram_sum(increase(h[2m])) != -Inf", 60_000));
+    assert_eq!(v[0].1, 12.999999999999998);
+}
+
+#[test]
 fn syntax_error_inside_an_aggregation_names_the_aggregation() {
     let q = Arc::new(StaticSeries::new(Vec::new()));
     let err = engine()

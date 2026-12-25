@@ -28,7 +28,7 @@ use super::functions::{
     create_labels_for_absent_function, function_call, get_metric_name, pick_or_interpolate_left,
     pick_or_interpolate_right, string_from_arg, EvalNodeHelper,
 };
-use super::histogram_stats::HistogramStatsIterator;
+use super::histogram_stats::HistogramStatsSeries;
 use super::quantile::quantile;
 use super::query_logger::ActiveQueryTracker;
 use super::storage::{
@@ -1630,25 +1630,21 @@ fn populate_expr_series(
             let mut series: Vec<Box<dyn StorageSeriesTrait>> = Vec::new();
             while let Some(s) = set.next_arc() {
                 query.check_deadline()?;
-                let labels = s.labels().clone();
-                let samples = if vs.skip_histogram_buckets {
-                    read_all_samples(Box::new(HistogramStatsIterator::new(s.iterator()))).map_err(
-                        |(err, src)| {
-                            if let Ok(mut slot) = query.last_error_source.lock() {
-                                *slot = src;
-                            }
-                            err
-                        },
-                    )?
+                let read = if vs.skip_histogram_buckets {
+                    HistogramStatsSeries::read(s.as_ref())
+                        .map(|s| Box::new(s) as Box<dyn StorageSeriesTrait>)
                 } else {
-                    read_all_samples(s.iterator()).map_err(|(err, src)| {
-                        if let Ok(mut slot) = query.last_error_source.lock() {
-                            *slot = src;
-                        }
-                        err
-                    })?
+                    read_all_samples(s.iterator()).map(|samples| {
+                        Box::new(StorageSeries::new(s.labels().clone(), samples))
+                            as Box<dyn StorageSeriesTrait>
+                    })
                 };
-                series.push(Box::new(StorageSeries::new(labels, samples)));
+                series.push(read.map_err(|(err, src)| {
+                    if let Ok(mut slot) = query.last_error_source.lock() {
+                        *slot = src;
+                    }
+                    err
+                })?);
             }
             if let Some(err) = set.err() {
                 query.check_deadline()?;
@@ -1739,13 +1735,20 @@ fn extract_groups_from_path(path: &[Expr]) -> (bool, Vec<String>) {
     }
 }
 
-type ReadSamplesError = (
+pub(super) type ReadSamplesError = (
     EngineError,
     Option<Arc<dyn std::error::Error + Send + Sync>>,
 );
 
 fn read_all_samples(
     mut it: Box<dyn ChunkIterator + '_>,
+) -> Result<Vec<StorageSample>, ReadSamplesError> {
+    read_all_samples_with(it.as_mut(), |_, _| {})
+}
+
+pub(super) fn read_all_samples_with<I: ChunkIterator + ?Sized>(
+    it: &mut I,
+    mut on_sample: impl FnMut(&I, super::storage::SampleValueKind),
 ) -> Result<Vec<StorageSample>, ReadSamplesError> {
     let mut out = Vec::new();
     loop {
@@ -1755,6 +1758,7 @@ fn read_all_samples(
             super::storage::SampleValueKind::None => break,
             super::storage::SampleValueKind::Float => {
                 out.push(it.at());
+                on_sample(it, kind);
             }
             super::storage::SampleValueKind::Histogram
             | super::storage::SampleValueKind::FloatHistogram => {
@@ -1768,6 +1772,7 @@ fn read_all_samples(
                     s.fh = Some(h);
                     s.h = None;
                     out.push(s);
+                    on_sample(it, kind);
                 }
             }
         }
@@ -3609,7 +3614,8 @@ impl Evaluator {
         } else {
             0
         };
-        let _ = buffer_extra;
+        let buffer_range = sel_range_ns / 1_000_000 + buffer_extra;
+        let step_range = buffer_range.min(self.interval);
         let mut start_timestamps = if self.use_start_timestamps
             && matches!(name, "rate" | "irate" | "increase" | "resets")
         {
@@ -3630,7 +3636,7 @@ impl Evaluator {
                 sts.floats.clear();
                 sts.histograms.clear();
             }
-            let mut it = super::storage::ForwardChunkIterator::new(s.iterator());
+            let mut it = super::storage::ForwardChunkIterator::new(s.iterator(), buffer_range);
             let input_drop_name = s.drop_name();
             let series_drop_name =
                 (name != "last_over_time" && name != "first_over_time") || input_drop_name;
@@ -3752,6 +3758,7 @@ impl Evaluator {
                         ss.floats.push(FPoint { t: ts, f: sample.f });
                     }
                 }
+                it.reduce_delta(step_range);
                 ts += self.interval.max(1);
                 step += 1;
             }
@@ -3845,7 +3852,10 @@ impl Evaluator {
         let series_list = self.selector_storage(vs);
         let mut iterators: Vec<super::storage::LookbackChunkIterator> = Vec::new();
         for s in &series_list {
-            iterators.push(super::storage::LookbackChunkIterator::new(s.iterator()));
+            iterators.push(super::storage::LookbackChunkIterator::new(
+                s.iterator(),
+                self.lookback_delta_ms - 1,
+            ));
         }
         let is_start_ts = c.func.name == "start_timestamp";
         let emit_samples = !is_start_ts || self.use_start_timestamps;
@@ -4355,7 +4365,8 @@ impl Evaluator {
         let mut mat = Vec::new();
         let offset_ms = vs.offset_ns / 1_000_000;
         for s in &series_list {
-            let mut lookback_it = super::storage::LookbackChunkIterator::new(s.iterator());
+            let mut lookback_it =
+                super::storage::LookbackChunkIterator::new(s.iterator(), self.lookback_delta_ms);
             let mut ss = Series::new(s.labels().clone());
             let mut ts = self.start_timestamp;
             let mut step = 0usize;
@@ -4429,7 +4440,8 @@ impl Evaluator {
         let _ = retrieve_start_timestamps;
         let mut matrix = Vec::new();
         for s in &series_list {
-            let mut it = s.iterator();
+            let mut it =
+                super::storage::ForwardChunkIterator::new(s.iterator(), maxt_eff - mint_eff);
             let mut floats = Vec::new();
             let mut histograms = Vec::new();
             let mut sts = if retrieve_start_timestamps {
@@ -4439,7 +4451,7 @@ impl Evaluator {
             };
             let (f, h, _st) = matrix_iter_slice(
                 self,
-                &mut *it,
+                &mut it,
                 mint_eff,
                 maxt_eff,
                 &mut floats,
@@ -4501,18 +4513,21 @@ impl Evaluator {
         let offset_ms = vs.offset_ns / 1_000_000;
         let mut matrix = Vec::new();
         for s in &series_list {
-            let mut it = s.iterator();
+            let mut it = super::storage::ForwardChunkIterator::new(
+                s.iterator(),
+                self.end_timestamp - self.start_timestamp + 2 * self.lookback_delta_ms,
+            );
+            let mut floats = Vec::new();
+            let mut histograms = Vec::new();
             let mut ss = Series::new(s.labels().clone());
             let mut ts = self.start_timestamp;
             while ts <= self.end_timestamp {
                 let data_ts = ts - offset_ms;
                 let mint = data_ts - self.lookback_delta_ms;
                 let maxt = data_ts + self.lookback_delta_ms;
-                let mut floats = Vec::new();
-                let mut histograms = Vec::new();
                 let (f, h, _) = matrix_iter_slice(
                     self,
-                    &mut *it,
+                    &mut it,
                     mint,
                     maxt,
                     &mut floats,
@@ -5729,7 +5744,7 @@ impl FParams {
 }
 
 fn vector_selector_single(
-    it: &mut dyn ChunkIterator,
+    it: &mut super::storage::LookbackChunkIterator,
     offset_ms: i64,
     ts: i64,
     lookback_delta_ms: i64,
@@ -5758,34 +5773,11 @@ fn vector_selector_single(
             let s = it.at();
             st = s.st;
             t = s.t;
-            h = it.at_float_histogram();
+            h = s.fh;
         }
     }
     if kind == super::storage::SampleValueKind::None || t > ref_time {
-        let mut prev = it.peek_prev();
-        if prev.is_none() {
-            // Unwrapped test iterators don't track their previous sample.
-            let mut probe_kind = it.seek(i64::MIN);
-            while probe_kind != super::storage::SampleValueKind::None {
-                let mut sample = it.at();
-                if sample.t > ref_time {
-                    break;
-                }
-                if matches!(
-                    probe_kind,
-                    super::storage::SampleValueKind::Histogram
-                        | super::storage::SampleValueKind::FloatHistogram
-                ) {
-                    sample.fh = it
-                        .at_float_histogram()
-                        .or_else(|| sample.h.as_ref().map(|h| h.to_float()));
-                    sample.h = None;
-                }
-                prev = Some(sample);
-                probe_kind = it.next();
-            }
-        }
-        let Some(s) = prev else {
+        let Some(s) = it.peek_prev() else {
             return Ok((0, 0, 0.0, None, false));
         };
         if s.t <= ref_time - lookback_delta_ms {
@@ -5813,7 +5805,7 @@ fn vector_selector_single(
 #[allow(clippy::too_many_arguments)]
 fn matrix_iter_slice(
     ev: &mut Evaluator,
-    it: &mut dyn ChunkIterator,
+    it: &mut super::storage::ForwardChunkIterator,
     mint: i64,
     maxt: i64,
     floats: &mut Vec<FPoint>,
@@ -5854,7 +5846,7 @@ fn matrix_iter_slice(
     let mut st = start_timestamps;
     let mut last_float_t = floats.last().map(|f| f.t).unwrap_or(mint);
     let mut last_hist_t = histograms.last().map(|h| h.t).unwrap_or(mint);
-    let mut kind = it.seek(mint);
+    let mut kind = it.seek_window(mint, maxt);
     if kind == super::storage::SampleValueKind::None {
         if let Some(err) = it.err() {
             return Err(EngineError::Storage(err));
@@ -6074,82 +6066,35 @@ fn set_offset_for_at_modifier(eval_time: i64, expr: &mut Expr) {
 }
 
 fn detect_histogram_stats_decoding(expr: &mut Expr) {
-    const STATS_FUNCS: &[&str] = &[
-        "histogram_count",
-        "histogram_sum",
-        "histogram_avg",
-        "timestamp",
-        "start_timestamp",
-        "absent",
-    ];
-    const SAFE_FUNCS: &[&str] = &[
-        "rate",
-        "increase",
-        "irate",
-        "delta",
-        "idelta",
-        "sum_over_time",
-        "avg_over_time",
-        "first_over_time",
-        "last_over_time",
-        "count_over_time",
-        "present_over_time",
-        "absent_over_time",
-        "ts_of_first_over_time",
-        "ts_of_last_over_time",
-        "label_replace",
-        "label_join",
-        "sort_by_label",
-        "sort_by_label_desc",
-        "info",
-    ];
-
     fn can_skip(path: &[Expr]) -> bool {
-        let mut stats_func_found = false;
+        let mut skip = false;
         for node in path.iter().rev() {
-            if matches!(node, Expr::Subquery(_)) {
-                return false;
-            }
-            if stats_func_found {
-                continue;
-            }
             match node {
-                Expr::Call(c) => {
-                    if STATS_FUNCS.contains(&c.func.name.as_str()) {
-                        stats_func_found = true;
-                        continue;
-                    }
-                    if !SAFE_FUNCS.contains(&c.func.name.as_str()) {
-                        return false;
-                    }
+                Expr::Subquery(_) => return false,
+                Expr::Call(c) => match c.func.name.as_str() {
+                    "histogram_count" | "histogram_sum" | "histogram_avg" | "timestamp"
+                    | "start_timestamp" | "absent" => skip = true,
+                    "histogram_quantile"
+                    | "histogram_quantiles"
+                    | "histogram_fraction"
+                    | "histogram_stddev"
+                    | "histogram_stdvar"
+                    | "changes" => return false,
+                    _ => {}
+                },
+                Expr::Aggregate(a) if a.op == ItemType::CountValues => return false,
+                Expr::Binary(b)
+                    if matches!(
+                        b.op,
+                        ItemType::TrimUpper | ItemType::TrimLower | ItemType::Eqlc | ItemType::Neq
+                    ) =>
+                {
+                    return false
                 }
-                Expr::Aggregate(a) => match a.op {
-                    ItemType::Sum
-                    | ItemType::Avg
-                    | ItemType::Count
-                    | ItemType::Group
-                    | ItemType::LimitK
-                    | ItemType::LimitRatio => {}
-                    _ => return false,
-                },
-                Expr::Binary(b) => match b.op {
-                    ItemType::Add
-                    | ItemType::Sub
-                    | ItemType::Mul
-                    | ItemType::Div
-                    | ItemType::Land
-                    | ItemType::Lor
-                    | ItemType::Lunless => {}
-                    _ => return false,
-                },
-                Expr::Paren(_)
-                | Expr::Unary(_)
-                | Expr::StepInvariant(_)
-                | Expr::MatrixSelector(_) => {}
-                _ => return false,
+                _ => {}
             }
         }
-        stats_func_found
+        skip
     }
 
     fn walk(expr: &mut Expr, path: &mut [Expr]) {
