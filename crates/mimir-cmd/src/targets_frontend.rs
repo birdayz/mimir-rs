@@ -715,6 +715,24 @@ fn combined_config(cfg: &MimirConfig) -> Result<mimir_frontend::CombinedFrontend
         Duration::from_secs(120),
     );
     c.mimir_query_engine = mimir_query_engine_config(cfg);
+    c.query_middleware.engine = querymiddleware::roundtrip::EngineOptions {
+        mimir_query_engine: c.query_engine == mimir_frontend::MIMIR_ENGINE,
+        max_samples: extra_i64(
+            cfg,
+            &["querier", "max_samples"],
+            "querier.max-samples",
+            50_000_000,
+        )
+        .max(1) as usize,
+        timeout: c.querier_timeout,
+        default_evaluation_interval: c.mimir_query_engine.default_evaluation_interval,
+        enable_delayed_name_removal: extra_bool(
+            cfg,
+            &["querier", "enable_delayed_name_removal_prometheus_engine"],
+            "querier.enable-delayed-name-removal-prometheus-engine",
+            false,
+        ),
+    };
     c.validate()
         .map_err(|e| anyhow!("query-frontend init: {e}"))?;
     Ok(c)
@@ -1186,8 +1204,17 @@ fn query_frontend_engine<L: querymiddleware::Limits + 'static>(
             registry: Some(engine_registry.clone()),
             enable_experimental_functions: true,
             enable_binop_fill_modifiers: true,
+            enable_delayed_name_removal: middleware.engine.enable_delayed_name_removal,
+            max_samples: middleware.engine.max_samples,
+            no_step_subquery_interval_fn: {
+                let interval = middleware.engine.default_evaluation_interval.as_millis() as i64;
+                Arc::new(move |_| interval)
+            },
             ..mimir_promql::engine::EngineOpts::default()
         };
+        if !combined.frontend_v2.look_back_delta.is_zero() {
+            classic_opts.lookback_delta = combined.frontend_v2.look_back_delta;
+        }
         if !combined.querier_timeout.is_zero() {
             classic_opts.timeout = combined.querier_timeout;
         }

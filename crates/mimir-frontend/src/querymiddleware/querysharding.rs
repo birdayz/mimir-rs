@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 mod materialized;
 #[allow(unused_imports)]
-pub(crate) use materialized::{evaluate_materialized, evaluate_materialized_with_expr};
+pub(crate) use materialized::{
+    evaluate_materialized, evaluate_materialized_with_expr, MaterializedEngine,
+};
 
 use super::astmapper::{
     astmapper::MapContext,
@@ -22,7 +24,7 @@ use super::astmapper::{
     stats::MapperStats,
 };
 use super::roundtrip::{
-    tenant_ids, HandlerResult, MetricsQueryHandler, MetricsQueryMiddleware,
+    tenant_ids, EngineOptions, HandlerResult, MetricsQueryHandler, MetricsQueryMiddleware,
     MetricsQueryMiddlewareFunc, MetricsQueryRequest, MiddlewareError, Response,
 };
 
@@ -304,6 +306,8 @@ pub struct QuerySharder {
     sharded_queries: Arc<parking_lot::Mutex<u64>>,
     metrics: Option<QueryShardingMetrics>,
     squasher: ShardingSquasher,
+    engine: std::sync::OnceLock<MaterializedEngine>,
+    engine_options: EngineOptions,
 }
 
 impl QuerySharder {
@@ -319,7 +323,19 @@ impl QuerySharder {
             sharded_queries: Arc::new(parking_lot::Mutex::new(0)),
             metrics: None,
             squasher: ShardingSquasher::EmbeddedQueries,
+            engine: Default::default(),
+            engine_options: EngineOptions::default(),
         }
+    }
+
+    pub fn with_engine_options(mut self, engine: EngineOptions) -> Self {
+        self.engine_options = engine;
+        self
+    }
+
+    fn engine(&self) -> &MaterializedEngine {
+        self.engine
+            .get_or_init(|| MaterializedEngine::new(&self.engine_options))
     }
 
     pub fn with_squasher(mut self, squasher: ShardingSquasher) -> Self {
@@ -512,7 +528,13 @@ impl MetricsQueryHandler for QueryShardingMiddleware {
             return self.next.do_req(ctx, req);
         };
         if shard_fanout_limiter(ctx).is_some() {
-            return execute_sharded_query_with_expr(ctx, req, &sharded, self.next.clone());
+            return execute_sharded_query_with_expr(
+                ctx,
+                req,
+                &sharded,
+                self.next.clone(),
+                self.sharder.engine(),
+            );
         }
         let max_parallelism = tenants
             .iter()
@@ -523,9 +545,21 @@ impl MetricsQueryHandler for QueryShardingMiddleware {
             Some(max) => {
                 let ctx =
                     context_with_shard_fanout_limiter(ctx, Arc::new(ShardFanoutLimiter::new(max)));
-                execute_sharded_query_with_expr(&ctx, req, &sharded, self.next.clone())
+                execute_sharded_query_with_expr(
+                    &ctx,
+                    req,
+                    &sharded,
+                    self.next.clone(),
+                    self.sharder.engine(),
+                )
             }
-            None => execute_sharded_query_with_expr(ctx, req, &sharded, self.next.clone()),
+            None => execute_sharded_query_with_expr(
+                ctx,
+                req,
+                &sharded,
+                self.next.clone(),
+                self.sharder.engine(),
+            ),
         }
     }
 }
@@ -536,7 +570,13 @@ pub fn execute_sharded_query(
     next: &dyn MetricsQueryHandler,
 ) -> HandlerResult {
     let expr = req.get_cloned_parsed_query()?;
-    execute_sharded_query_inner(ctx, req, &expr, NextHandler::Borrowed(next))
+    execute_sharded_query_inner(
+        ctx,
+        req,
+        &expr,
+        NextHandler::Borrowed(next),
+        &MaterializedEngine::new(&EngineOptions::default()),
+    )
 }
 
 /// Like [`execute_sharded_query`], but reuses the already parsed sharded expression
@@ -546,8 +586,9 @@ pub(crate) fn execute_sharded_query_with_expr(
     req: &MetricsQueryRequest,
     expr: &Expr,
     next: Arc<dyn MetricsQueryHandler>,
+    engine: &MaterializedEngine,
 ) -> HandlerResult {
-    execute_sharded_query_inner(ctx, req, expr, NextHandler::Shared(next))
+    execute_sharded_query_inner(ctx, req, expr, NextHandler::Shared(next), engine)
 }
 
 enum NextHandler<'a> {
@@ -595,6 +636,7 @@ fn execute_sharded_query_inner(
     req: &MetricsQueryRequest,
     expr: &Expr,
     next: NextHandler<'_>,
+    engine: &MaterializedEngine,
 ) -> HandlerResult {
     let mut selectors = Vec::new();
     let mut tasks_input: Vec<(usize, Expr)> = Vec::new();
@@ -692,7 +734,7 @@ fn execute_sharded_query_inner(
         infos.extend(remove_all_annotation_position_information(&response.infos));
     }
     let entries: Vec<_> = selectors.into_iter().zip(streams_per_selector).collect();
-    let mut response = evaluate_materialized_with_expr(req, Some(expr), entries)?;
+    let mut response = evaluate_materialized_with_expr(req, Some(expr), entries, engine)?;
     if let Response::Prometheus(prom) = &mut response {
         prom.warnings.append(&mut warnings);
         prom.infos.append(&mut infos);

@@ -119,23 +119,27 @@ func w5Histogram(t int64, h *histogram.FloatHistogram) *w5Hist {
 	}
 }
 
+func w5BuildSeries(s w5SeriesIn) storage.Series {
+	samples := make([]chunks.Sample, 0, len(s.Floats)+len(s.Histograms))
+	for _, f := range s.Floats {
+		samples = append(samples, sampleWithFloat{t: f.T, f: math.Float64frombits(f.Bits)})
+	}
+	for _, h := range s.Histograms {
+		if h.IsFloat {
+			samples = append(samples, sampleWithFloatHistogram{t: h.TimestampMs, fh: toPromFloatHistogram(h)})
+		} else {
+			ih := toPromHistogram(h)
+			samples = append(samples, w5IntHistSample{t: h.TimestampMs, h: ih, fh: ih.ToFloat(nil)})
+		}
+	}
+	sort.SliceStable(samples, func(i, j int) bool { return samples[i].T() < samples[j].T() })
+	return w5ListSeries{lbls: w4LabelsFromJSON(s.Labels), samples: samples}
+}
+
 func w5BuildQueryable(in []w5SeriesIn) storage.Queryable {
 	series := make([]storage.Series, 0, len(in))
 	for _, s := range in {
-		samples := make([]chunks.Sample, 0, len(s.Floats)+len(s.Histograms))
-		for _, f := range s.Floats {
-			samples = append(samples, sampleWithFloat{t: f.T, f: math.Float64frombits(f.Bits)})
-		}
-		for _, h := range s.Histograms {
-			if h.IsFloat {
-				samples = append(samples, sampleWithFloatHistogram{t: h.TimestampMs, fh: toPromFloatHistogram(h)})
-			} else {
-				ih := toPromHistogram(h)
-				samples = append(samples, w5IntHistSample{t: h.TimestampMs, h: ih, fh: ih.ToFloat(nil)})
-			}
-		}
-		sort.SliceStable(samples, func(i, j int) bool { return samples[i].T() < samples[j].T() })
-		series = append(series, w5ListSeries{lbls: w4LabelsFromJSON(s.Labels), samples: samples})
+		series = append(series, w5BuildSeries(s))
 	}
 	return &w5SortedQueryable{series: series}
 }

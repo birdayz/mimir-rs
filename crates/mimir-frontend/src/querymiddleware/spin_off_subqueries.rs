@@ -15,9 +15,10 @@ use super::limits::Limits;
 use super::model_extra::PrometheusRangeQueryRequest;
 use super::querysharding::{
     evaluate_materialized, remove_all_annotation_position_information, remove_duplicates,
+    MaterializedEngine,
 };
 use super::roundtrip::{
-    tenant_ids, Context, HandlerResult, MetricsQueryHandler, MetricsQueryMiddleware,
+    tenant_ids, Context, EngineOptions, HandlerResult, MetricsQueryHandler, MetricsQueryMiddleware,
     MetricsQueryMiddlewareFunc, MetricsQueryRequest, MiddlewareError, Response,
     INSTANT_QUERY_PATH_SUFFIX, QUERY_RANGE_PATH_SUFFIX,
 };
@@ -143,14 +144,31 @@ pub fn new_middleware(
     opts: Options,
     metrics: Metrics,
 ) -> Arc<dyn MetricsQueryMiddleware> {
-    let default_step = mimir_promql::engine::EngineOpts::default().no_step_subquery_interval_fn;
+    new_middleware_with_engine(
+        limits,
+        range_middleware,
+        opts,
+        metrics,
+        EngineOptions::default(),
+    )
+}
+
+pub fn new_middleware_with_engine(
+    limits: Arc<dyn Limits>,
+    range_middleware: Option<Arc<dyn MetricsQueryMiddleware>>,
+    opts: Options,
+    metrics: Metrics,
+    engine: EngineOptions,
+) -> Arc<dyn MetricsQueryMiddleware> {
+    let default_step_ms = engine.default_evaluation_interval.as_millis() as i64;
+    let engine = Arc::new(MaterializedEngine::new(&engine));
     Arc::new(MetricsQueryMiddlewareFunc(Arc::new(move |next| {
         let range_next = range_middleware
             .as_ref()
             .map_or_else(|| next.clone(), |mw| mw.wrap(next.clone()));
         let limits = limits.clone();
         let metrics = metrics.clone();
-        let default_step = default_step.clone();
+        let engine = engine.clone();
         Arc::new(move |ctx: &Context, req: &MetricsQueryRequest| {
             if !tenant_ids(ctx)?
                 .iter()
@@ -169,7 +187,7 @@ pub fn new_middleware(
                 parsed,
                 &plan,
                 &metrics,
-                default_step.as_ref(),
+                &|_| default_step_ms,
                 opts,
             )
             .map_err(|e| MiddlewareError::bad_data(format!("invalid parameter \"query\": {e}")))?
@@ -182,6 +200,7 @@ pub fn new_middleware(
                 plan,
                 next.as_ref(),
                 range_next.as_ref(),
+                &engine,
             )
         })
     })))
@@ -220,6 +239,7 @@ fn execute(
     plan: Plan,
     next: &dyn MetricsQueryHandler,
     range_next: &dyn MetricsQueryHandler,
+    engine: &MaterializedEngine,
 ) -> HandlerResult {
     let MetricsQueryRequest::Instant(parent) = req else {
         return Err(MiddlewareError::internal(
@@ -280,7 +300,7 @@ fn execute(
         };
         entries.push((key, streams));
     }
-    let Response::Prometheus(mut result) = evaluate_materialized(req, entries)? else {
+    let Response::Prometheus(mut result) = evaluate_materialized(req, entries, engine)? else {
         return Err(MiddlewareError::internal("expected a Prometheus response"));
     };
     result.headers = metadata.headers.get_headers();

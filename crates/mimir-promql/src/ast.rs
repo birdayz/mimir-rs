@@ -1093,7 +1093,7 @@ fn format_float_f(v: f64) -> String {
         return "0".to_string();
     }
     // Go strconv.FormatFloat(v, 'f', -1, 64), as used by parser.NumberLiteral.
-    format!("{v}")
+    mimir_common::go_float::shortest(v)
 }
 
 /// Formats a duration in nanoseconds like prometheus/common/model.Duration.String().
@@ -1290,7 +1290,7 @@ pub fn go_quote(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{0b}' => out.push_str("\\v"),
             c if is_go_printable(c) => out.push(c),
-            c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if c < ' ' || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
             c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push_str(&format!("\\U{:08x}", c as u32)),
         }
@@ -1313,7 +1313,7 @@ pub fn go_quote_rune(c: char) -> String {
         '\t' => out.push_str("\\t"),
         '\u{0b}' => out.push_str("\\v"),
         c if is_go_printable(c) => out.push(c),
-        c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+        c if c < ' ' || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
         c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
         c => out.push_str(&format!("\\U{:08x}", c as u32)),
     }
@@ -1325,7 +1325,7 @@ fn is_go_printable(c: char) -> bool {
     if c == ' ' {
         return true;
     }
-    if c.is_control() {
+    if c.is_control() || c.is_whitespace() {
         return false;
     }
     let cp = c as u32;
@@ -1336,7 +1336,8 @@ fn is_go_printable(c: char) -> bool {
         || (0x2028..=0x202f).contains(&cp)
         || (0x2060..=0x206f).contains(&cp)
         || cp == 0xfeff
-        || (0xfff0..=0xffff).contains(&cp)
+        || (0xfff0..=0xfffb).contains(&cp)
+        || (0xfffe..=0xffff).contains(&cp)
     {
         return false;
     }

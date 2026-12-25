@@ -275,7 +275,10 @@ impl ChunkIterator for VecSampleIterator {
     }
 
     fn seek(&mut self, t: i64) -> SampleValueKind {
-        let mut i = 0usize;
+        let mut i = match usize::try_from(self.idx) {
+            Ok(i) if self.samples.get(i).is_some_and(|s| s.t < t) => i,
+            _ => 0,
+        };
         while i < self.samples.len() && self.samples[i].t < t {
             i += 1;
         }
@@ -289,6 +292,10 @@ impl ChunkIterator for VecSampleIterator {
         self.load(i)
     }
 
+    fn at_t(&self) -> i64 {
+        self.current.as_ref().map_or(0, |s| s.t)
+    }
+
     fn at(&self) -> Sample {
         self.current.clone().unwrap_or(Sample {
             t: 0,
@@ -300,29 +307,26 @@ impl ChunkIterator for VecSampleIterator {
     }
 }
 
-/// Iterator wrapper that keeps the sample before the current one, matching
-/// Prometheus' memoized series iterator. Seeks are amortized forward scans.
+/// Port of `MemoizedSeriesIterator` in storage/memoized_iterator.go: keeps the sample before the
+/// current one and seeks the inner iterator over gaps larger than `delta`.
 pub struct LookbackChunkIterator<'a> {
     inner: Box<dyn ChunkIterator + 'a>,
-    current: Option<Sample>,
-    current_kind: SampleValueKind,
+    delta: i64,
+    last_time: i64,
+    kind: SampleValueKind,
     prev: Option<Sample>,
-    started: bool,
 }
 
 impl<'a> LookbackChunkIterator<'a> {
-    pub fn new(inner: Box<dyn ChunkIterator + 'a>) -> Self {
+    pub fn new(mut inner: Box<dyn ChunkIterator + 'a>, delta: i64) -> Self {
+        let kind = Self::normalize_kind(inner.next());
         Self {
             inner,
-            current: None,
-            current_kind: SampleValueKind::None,
+            delta,
+            last_time: i64::MIN,
+            kind,
             prev: None,
-            started: false,
         }
-    }
-
-    pub fn prev(&self) -> Option<Sample> {
-        self.prev.clone()
     }
 
     fn normalize_kind(kind: SampleValueKind) -> SampleValueKind {
@@ -333,120 +337,70 @@ impl<'a> LookbackChunkIterator<'a> {
         }
     }
 
-    fn sample_at_current(&mut self) -> Option<Sample> {
-        if self.current_kind == SampleValueKind::None {
-            return None;
-        }
+    pub fn peek_prev(&self) -> Option<Sample> {
+        self.prev.clone()
+    }
+
+    pub fn at(&self) -> Sample {
         let mut sample = self.inner.at();
-        if matches!(
-            self.current_kind,
-            SampleValueKind::Histogram | SampleValueKind::FloatHistogram
-        ) {
+        if self.kind == SampleValueKind::FloatHistogram {
             sample.fh = self
                 .inner
                 .at_float_histogram()
                 .or_else(|| sample.h.as_ref().map(|h| h.to_float()));
             sample.h = None;
         }
-        Some(sample)
+        sample
     }
 
-    fn advance_to_next(&mut self) -> SampleValueKind {
-        self.prev = self.current.take();
-        let kind = Self::normalize_kind(self.inner.next());
-        self.current_kind = kind;
-        self.current = self.sample_at_current();
-        kind
-    }
-
-    fn restart_and_seek(&mut self, t: i64) -> SampleValueKind {
-        self.prev = None;
-        self.current = None;
-        self.current_kind = SampleValueKind::None;
-        self.started = true;
-        let mut kind = Self::normalize_kind(self.inner.seek(i64::MIN));
-        if kind == SampleValueKind::None {
-            return SampleValueKind::None;
+    fn set_kind(&mut self, kind: SampleValueKind) {
+        self.kind = Self::normalize_kind(kind);
+        if self.kind != SampleValueKind::None {
+            self.last_time = self.inner.at_t();
         }
-        self.current_kind = kind;
-        self.current = self.sample_at_current();
-        while self.current.as_ref().is_some_and(|s| s.t < t) {
-            kind = self.advance_to_next();
-            if kind == SampleValueKind::None {
-                return SampleValueKind::None;
-            }
-        }
-        self.current_kind = kind;
-        kind
     }
 
     pub fn seek(&mut self, t: i64) -> SampleValueKind {
-        if !self.started {
-            return self.restart_and_seek(t);
-        }
-        match self.current.as_ref() {
-            None => SampleValueKind::None,
-            Some(sample) if sample.t == t => self.current_kind,
-            Some(sample) if sample.t > t => self.restart_and_seek(t),
-            Some(_) => {
-                let mut kind = self.current_kind;
-                while kind != SampleValueKind::None
-                    && self.current.as_ref().is_some_and(|s| s.t < t)
-                {
-                    kind = self.advance_to_next();
-                }
-                kind
-            }
-        }
-    }
-}
-
-impl ChunkIterator for LookbackChunkIterator<'_> {
-    fn next(&mut self) -> SampleValueKind {
-        if !self.started {
-            self.started = true;
+        let jump_to = t - self.delta;
+        if self.kind != SampleValueKind::None && jump_to > self.last_time {
             self.prev = None;
-            self.current_kind = Self::normalize_kind(self.inner.next());
-            self.current = self.sample_at_current();
-            return self.current_kind;
+            let kind = if self.inner.at_t() < jump_to {
+                self.inner.seek(jump_to)
+            } else {
+                self.kind
+            };
+            self.set_kind(kind);
         }
-        self.advance_to_next()
+        while self.kind != SampleValueKind::None && self.last_time < t {
+            self.prev = Some(self.at());
+            let kind = self.inner.next();
+            self.set_kind(kind);
+        }
+        self.kind
     }
 
-    fn seek(&mut self, t: i64) -> SampleValueKind {
-        LookbackChunkIterator::seek(self, t)
-    }
-
-    fn at(&self) -> Sample {
-        self.current.clone().unwrap_or_default()
-    }
-
-    fn at_float_histogram(&self) -> Option<FloatHistogram> {
-        self.current.as_ref().and_then(|sample| sample.fh.clone())
-    }
-
-    fn peek_prev(&self) -> Option<Sample> {
-        self.prev.clone()
-    }
-
-    fn err(&self) -> Option<String> {
+    pub fn err(&self) -> Option<String> {
         self.inner.err()
     }
 }
 
 /// Forward-only iterator for range-vector scans. Each step continues where the
-/// previous one stopped instead of seeking from the start of the series.
+/// previous one stopped instead of seeking from the start of the series. Like
+/// `BufferedSeriesIterator.Seek` in storage/buffer.go it seeks the inner iterator over gaps
+/// larger than `delta`, which decides what `HistogramStatsSeries` knows about the previous sample.
 pub struct ForwardChunkIterator<'a> {
     inner: Box<dyn ChunkIterator + 'a>,
+    delta: i64,
     current: Option<Sample>,
     current_kind: SampleValueKind,
     started: bool,
 }
 
 impl<'a> ForwardChunkIterator<'a> {
-    pub fn new(inner: Box<dyn ChunkIterator + 'a>) -> Self {
+    pub fn new(inner: Box<dyn ChunkIterator + 'a>, delta: i64) -> Self {
         Self {
             inner,
+            delta,
             current: None,
             current_kind: SampleValueKind::None,
             started: false,
@@ -484,6 +438,23 @@ impl<'a> ForwardChunkIterator<'a> {
     fn advance(&mut self) -> SampleValueKind {
         self.current_kind = Self::normalize_kind(self.inner.next());
         self.read_current()
+    }
+
+    pub fn reduce_delta(&mut self, delta: i64) {
+        self.delta = self.delta.min(delta);
+    }
+
+    pub fn seek_window(&mut self, mint: i64, maxt: i64) -> SampleValueKind {
+        if !self.started {
+            self.started = true;
+            self.advance();
+        }
+        let jump_to = maxt - self.delta;
+        if self.current.as_ref().is_some_and(|s| jump_to > s.t) {
+            self.current_kind = Self::normalize_kind(self.inner.seek(jump_to));
+            self.read_current();
+        }
+        self.seek_forward(mint)
     }
 
     pub fn seek_forward(&mut self, t: i64) -> SampleValueKind {

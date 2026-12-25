@@ -3,8 +3,6 @@
 //! Quantile helpers for classic and native histograms. The pinned upstream
 //! source is Prometheus v1.99.0 (the same source vendored by Mimir).
 
-use std::cmp::Ordering;
-
 use mimir_common::math_util;
 use mimir_tsdb::chunkenc::histogram_model::Bucket as NativeBucket;
 use mimir_tsdb::chunkenc::{is_stale_nan, FloatHistogram};
@@ -23,17 +21,6 @@ pub const SMALL_DELTA_TOLERANCE: f64 = 1e-12;
 pub struct Bucket {
     pub upper_bound: f64,
     pub count: f64,
-}
-
-fn compare_bucket_upper_bounds(a: &Bucket, b: &Bucket) -> Ordering {
-    // We don't expect the bucket boundary to be a NaN.
-    if a.upper_bound < b.upper_bound {
-        Ordering::Less
-    } else if a.upper_bound > b.upper_bound {
-        Ordering::Greater
-    } else {
-        Ordering::Equal
-    }
 }
 
 /// Merges buckets with the same upper bound.
@@ -148,7 +135,9 @@ pub fn ensure_monotonic(buckets: &mut [Bucket], tolerance: f64) -> (bool, bool, 
 ///
 /// Returns
 /// `(quantile, forced_monotonic, fixed_precision, min_bucket, max_bucket, max_diff)`.
-pub fn bucket_quantile(q: f64, buckets: &[Bucket]) -> (f64, bool, bool, f64, f64, f64) {
+/// Like in Go, `buckets` keeps its length but is sorted, merged and made monotonic in place, which
+/// changes what a second call with the same buckets returns and warns about.
+pub fn bucket_quantile(q: f64, buckets: &mut [Bucket]) -> (f64, bool, bool, f64, f64, f64) {
     let mut forced_monotonic = false;
     let mut fixed_precision = false;
     let mut min_bucket = 0.0;
@@ -196,8 +185,7 @@ pub fn bucket_quantile(q: f64, buckets: &[Bucket]) -> (f64, bool, bool, f64, f64
         );
     }
 
-    let mut buckets = buckets.to_vec();
-    buckets.sort_by(compare_bucket_upper_bounds);
+    mimir_common::gosort::sort_by(buckets, |a, b| a.upper_bound < b.upper_bound);
     if buckets[buckets.len() - 1].upper_bound != f64::INFINITY {
         return (
             f64::NAN,
@@ -209,10 +197,10 @@ pub fn bucket_quantile(q: f64, buckets: &[Bucket]) -> (f64, bool, bool, f64, f64
         );
     }
 
-    let coalesced_len = coalesce_buckets(&mut buckets).len();
-    buckets.truncate(coalesced_len);
+    let coalesced_len = coalesce_buckets(buckets).len();
+    let buckets = &mut buckets[..coalesced_len];
     let (forced, fixed, min_b, max_b, max_d) =
-        ensure_monotonic_and_ignore_small_deltas(&mut buckets, SMALL_DELTA_TOLERANCE);
+        ensure_monotonic_and_ignore_small_deltas(buckets, SMALL_DELTA_TOLERANCE);
     forced_monotonic = forced;
     fixed_precision = fixed;
     min_bucket = min_b;
@@ -611,12 +599,7 @@ pub fn quantile(q: f64, values: &mut [f64]) -> f64 {
     if q > 1.0 {
         return f64::INFINITY;
     }
-    values.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-    });
+    mimir_common::gosort::sort_by(values, |a, b| a.is_nan() || a < b);
     let n = values.len() as f64;
     let rank = q * (n - 1.0);
     let lower_index = rank.floor().max(0.0);

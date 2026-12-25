@@ -3,7 +3,7 @@
 //! Query construction, preprocessing, range/instant execution, selector and
 //! subquery evaluation, binary operations, aggregations, and result assembly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +28,7 @@ use super::functions::{
     create_labels_for_absent_function, function_call, get_metric_name, pick_or_interpolate_left,
     pick_or_interpolate_right, string_from_arg, EvalNodeHelper,
 };
-use super::histogram_stats::HistogramStatsIterator;
+use super::histogram_stats::HistogramStatsSeries;
 use super::quantile::quantile;
 use super::query_logger::ActiveQueryTracker;
 use super::storage::{
@@ -1630,32 +1630,28 @@ fn populate_expr_series(
             let mut series: Vec<Box<dyn StorageSeriesTrait>> = Vec::new();
             while let Some(s) = set.next_arc() {
                 query.check_deadline()?;
-                let labels = s.labels().clone();
-                let samples = if vs.skip_histogram_buckets {
-                    read_all_samples(Box::new(HistogramStatsIterator::new(s.iterator()))).map_err(
-                        |(err, src)| {
-                            if let Ok(mut slot) = query.last_error_source.lock() {
-                                *slot = src;
-                            }
-                            err
-                        },
-                    )?
+                let read = if vs.skip_histogram_buckets {
+                    HistogramStatsSeries::read(s.as_ref())
+                        .map(|s| Box::new(s) as Box<dyn StorageSeriesTrait>)
                 } else {
-                    read_all_samples(s.iterator()).map_err(|(err, src)| {
-                        if let Ok(mut slot) = query.last_error_source.lock() {
-                            *slot = src;
-                        }
-                        err
-                    })?
+                    read_all_samples(s.iterator()).map(|samples| {
+                        Box::new(StorageSeries::new(s.labels().clone(), samples))
+                            as Box<dyn StorageSeriesTrait>
+                    })
                 };
-                series.push(Box::new(StorageSeries::new(labels, samples)));
+                series.push(read.map_err(|(err, src)| {
+                    if let Ok(mut slot) = query.last_error_source.lock() {
+                        *slot = src;
+                    }
+                    err
+                })?);
             }
             if let Some(err) = set.err() {
                 query.check_deadline()?;
                 if let Ok(mut slot) = query.last_error_source.lock() {
                     *slot = set.err_source();
                 }
-                return Err(EngineError::Storage(err));
+                return Err(EngineError::Storage(format!("expanding series: {err}")));
             }
             let series: Vec<Arc<dyn StorageSeriesTrait>> =
                 series.into_iter().map(Arc::from).collect();
@@ -1739,13 +1735,20 @@ fn extract_groups_from_path(path: &[Expr]) -> (bool, Vec<String>) {
     }
 }
 
-type ReadSamplesError = (
+pub(super) type ReadSamplesError = (
     EngineError,
     Option<Arc<dyn std::error::Error + Send + Sync>>,
 );
 
 fn read_all_samples(
     mut it: Box<dyn ChunkIterator + '_>,
+) -> Result<Vec<StorageSample>, ReadSamplesError> {
+    read_all_samples_with(it.as_mut(), |_, _| {})
+}
+
+pub(super) fn read_all_samples_with<I: ChunkIterator + ?Sized>(
+    it: &mut I,
+    mut on_sample: impl FnMut(&I, super::storage::SampleValueKind),
 ) -> Result<Vec<StorageSample>, ReadSamplesError> {
     let mut out = Vec::new();
     loop {
@@ -1755,6 +1758,7 @@ fn read_all_samples(
             super::storage::SampleValueKind::None => break,
             super::storage::SampleValueKind::Float => {
                 out.push(it.at());
+                on_sample(it, kind);
             }
             super::storage::SampleValueKind::Histogram
             | super::storage::SampleValueKind::FloatHistogram => {
@@ -1768,6 +1772,7 @@ fn read_all_samples(
                     s.fh = Some(h);
                     s.h = None;
                     out.push(s);
+                    on_sample(it, kind);
                 }
             }
         }
@@ -1876,6 +1881,24 @@ impl Evaluator {
         Ok(())
     }
 
+    /// Adds the result of one step to the output of Go's `rangeEval`.
+    fn append_step_result(
+        &self,
+        ts: i64,
+        result: Vector,
+        out: &mut SeriesAndTimestamps,
+    ) -> Result<(), EngineError> {
+        if self.start_timestamp != self.end_timestamp {
+            return result.into_iter().try_for_each(|s| out.append(ts, s));
+        }
+        if !self.enable_delayed_name_removal && vector_contains_same_label_set(&result) {
+            return Err(duplicate_labelset_error());
+        }
+        out.matrix
+            .extend(result.into_iter().map(|s| Series::from_sample(ts, s)));
+        Ok(())
+    }
+
     fn finish_range_eval(&mut self, original_num_samples: i64, matrix: &Matrix) {
         self.current_samples = original_num_samples + matrix_total_samples(matrix);
         self.stats.update_peak(self.current_samples);
@@ -1933,7 +1956,12 @@ impl Evaluator {
                     self.smooth_series(vs)
                 } else {
                     Ok((
-                        Value::Matrix(self.eval_series(vs, None)?),
+                        Value::Matrix(self.eval_series(
+                            &self.selector_storage(vs),
+                            vs.offset_ns / 1_000_000,
+                            false,
+                            None,
+                        )?),
                         Annotations::new(),
                     ))
                 }
@@ -2073,6 +2101,7 @@ impl Evaluator {
                 f.f = -f.f;
             }
             for h in &mut s.histograms {
+                h.h = h.h.copy();
                 h.h.mul(-1.0);
             }
         }
@@ -2108,7 +2137,7 @@ impl Evaluator {
                 let rv = r.get(idx).copied().unwrap_or(f64::NAN);
                 floats.push(FPoint {
                     t: ts,
-                    f: scalar_binop(b.op, lv, rv),
+                    f: scalar_binop(b.op, lv, rv)?,
                 });
                 self.account_result_samples(1, &mut temp_num_samples)?;
                 idx += 1;
@@ -2227,7 +2256,7 @@ impl Evaluator {
                     let mut annos = Annotations::new();
                     let result = vector_elem_binop(op, lhs, rhs, return_bool, &mut annos, pos)?;
                     warnings.merge(&annos);
-                    if let Some(mut result) = result {
+                    if let ElemBinop::Keep(mut result) = result {
                         if op.is_comparison_operator() && swap && !return_bool {
                             result.f = sample.f;
                             result.h = sample.h.clone();
@@ -2277,6 +2306,9 @@ impl Evaluator {
                 out.push(s);
             }
         }
+        if self.start_timestamp != self.end_timestamp || !self.enable_delayed_name_removal {
+            out = merge_series_with_same_labelset(out)?;
+        }
         self.finish_range_eval(original_num_samples, &out);
         Ok((Value::Matrix(out), warnings))
     }
@@ -2306,8 +2338,7 @@ impl Evaluator {
         let rhs_matrix = into_matrix(right)?;
         let mut temp_num_samples = self.current_samples;
         let steps = self.num_steps();
-        let mut result: Matrix = Vec::new();
-        let mut result_index: HashMap<u64, usize> = HashMap::new();
+        let mut result = SeriesAndTimestamps::default();
         let mut sig_ordinals: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut lhs_helpers = vec![0usize; lhs_matrix.len()];
         let mut rhs_helpers = vec![0usize; rhs_matrix.len()];
@@ -2394,46 +2425,14 @@ impl Evaluator {
                     b.position_range(),
                 )?,
             };
-            let mut seen_at_step: HashSet<u64> = HashSet::new();
-            for sample in out {
-                let raw_hash = sample.metric.hash();
-                if !seen_at_step.insert(raw_hash) {
-                    return Err(EngineError::InvalidQuery(
-                        "vector cannot contain metrics with the same labelset".to_string(),
-                    ));
-                }
-                let output_metric = sample.metric.clone();
-                let hash = output_metric.hash();
-                let idx = *result_index.entry(hash).or_insert_with(|| {
-                    result.push(Series {
-                        metric: output_metric.clone(),
-                        floats: Vec::new(),
-                        histograms: Vec::new(),
-                        drop_name: false,
-                    });
-                    result.len() - 1
-                });
-                result[idx].drop_name |= sample.drop_name;
-                if let Some(h) = sample.h {
-                    result[idx].histograms.push(HPoint { t: ts, h });
-                } else {
-                    result[idx].floats.push(FPoint { t: ts, f: sample.f });
-                }
-            }
             lhs_vec.clear();
             rhs_vec.clear();
-            let result_count = result
-                .iter()
-                .map(|s| {
-                    i64::from(s.floats.iter().any(|f| f.t == ts))
-                        + i64::from(s.histograms.iter().any(|h| h.t == ts))
-                })
-                .sum();
-            self.account_result_samples(result_count, &mut temp_num_samples)?;
+            self.account_result_samples(total_samples(&out), &mut temp_num_samples)?;
+            self.append_step_result(ts, out, &mut result)?;
             ts += self.interval.max(1);
         }
-        self.finish_range_eval(original_num_samples, &result);
-        Ok((Value::Matrix(result), warnings))
+        self.finish_range_eval(original_num_samples, &result.matrix);
+        Ok((Value::Matrix(result.matrix), warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2523,6 +2522,7 @@ impl Evaluator {
         let mut matched_sigs_present = vec![false; num_sigs];
         let mut matched_sigs: Vec<HashSet<u64>> = vec![HashSet::new(); num_sigs];
         let mut out = Vec::new();
+        let mut last_err: Option<Result<Annotations, EngineError>> = None;
         let drop_metric_name = !self.enable_delayed_name_removal && return_bool;
 
         let do_bin_op = |ls: &Sample,
@@ -2531,11 +2531,25 @@ impl Evaluator {
                          matched_sigs_present: &mut [bool],
                          matched_sigs: &mut [HashSet<u64>],
                          out: &mut Vec<Sample>,
-                         warnings: &mut Annotations|
+                         last_err: &mut Option<Result<Annotations, EngineError>>|
          -> Result<(), EngineError> {
             let (lhs_value, rhs_value) = if swapped { (rs, ls) } else { (ls, rs) };
-            let maybe_sample =
-                vector_elem_binop(op, lhs_value, rhs_value, return_bool, warnings, pos)?;
+            let mut annos = Annotations::new();
+            let result =
+                match vector_elem_binop(op, lhs_value, rhs_value, return_bool, &mut annos, pos) {
+                    Err(err) => {
+                        *last_err = Some(Err(err));
+                        return Ok(());
+                    }
+                    Ok(ElemBinop::Failed(_)) => {
+                        *last_err = Some(Ok(annos));
+                        return Ok(());
+                    }
+                    Ok(result) => result,
+                };
+            if !annos.is_empty() {
+                *last_err = Some(Ok(annos));
+            }
             let metric = result_metric(&ls.metric, &rs.metric, op, matching, drop_metric_name);
             if one_to_one {
                 if matched_sigs_present[sig_ord] {
@@ -2551,7 +2565,7 @@ impl Evaluator {
                         .to_string(),
                 ));
             }
-            let Some(mut sample) = maybe_sample else {
+            let ElemBinop::Keep(mut sample) = result else {
                 return Ok(());
             };
             sample.metric = metric;
@@ -2570,7 +2584,7 @@ impl Evaluator {
                     &mut matched_sigs_present,
                     &mut matched_sigs,
                     &mut out,
-                    warnings,
+                    &mut last_err,
                 )?;
             } else if let Some(fill) = fill_rhs {
                 let rs = Sample {
@@ -2587,7 +2601,7 @@ impl Evaluator {
                     &mut matched_sigs_present,
                     &mut matched_sigs,
                     &mut out,
-                    warnings,
+                    &mut last_err,
                 )?;
             }
         }
@@ -2613,9 +2627,14 @@ impl Evaluator {
                     &mut matched_sigs_present,
                     &mut matched_sigs,
                     &mut out,
-                    warnings,
+                    &mut last_err,
                 )?;
             }
+        }
+        match last_err {
+            Some(Err(err)) => return Err(err),
+            Some(Ok(annos)) => warnings.merge(&annos),
+            None => {}
         }
         Ok(out)
     }
@@ -2711,6 +2730,9 @@ impl Evaluator {
         let input = into_matrix(input)?;
         match op {
             ItemType::TopK | ItemType::BottomK | ItemType::LimitK => {
+                if fp.max_value < 1.0 {
+                    return Ok((Value::Matrix(Vec::new()), warnings));
+                }
                 if fp.has_any_nan {
                     return Err(EngineError::InvalidQuery(
                         "Parameter value is NaN".to_string(),
@@ -2719,25 +2741,33 @@ impl Evaluator {
                 if fp.min_value <= MIN_INT64_F64 {
                     return Err(EngineError::InvalidQuery(format!(
                         "Scalar value {} underflows int64",
-                        super::value::format_go_float(fp.min_value)
+                        mimir_common::logging::go_format_float_v(fp.min_value)
                     )));
                 }
                 if fp.max_value >= MAX_INT64_F64 {
                     return Err(EngineError::InvalidQuery(format!(
                         "Scalar value {} overflows int64",
-                        super::value::format_go_float(fp.max_value)
+                        mimir_common::logging::go_format_float_v(fp.max_value)
                     )));
-                }
-                if fp.max_value < 1.0 {
-                    return Ok((Value::Matrix(Vec::new()), warnings));
                 }
             }
             ItemType::LimitRatio => {
+                if fp.max_value == 0.0 && fp.min_value == 0.0 {
+                    return Ok((Value::Matrix(Vec::new()), warnings));
+                }
                 if fp.has_any_nan {
                     return Err(EngineError::InvalidQuery("Ratio value is NaN".to_string()));
                 }
-                if fp.max_value == 0.0 && fp.min_value == 0.0 {
-                    return Ok((Value::Matrix(Vec::new()), warnings));
+                let pos = a
+                    .param
+                    .as_deref()
+                    .map(|p| p.position_range())
+                    .unwrap_or_default();
+                if fp.max_value > 1.0 {
+                    warnings.add(annotations::invalid_ratio_warning(fp.max_value, 1.0, pos));
+                }
+                if fp.min_value < -1.0 {
+                    warnings.add(annotations::invalid_ratio_warning(fp.min_value, -1.0, pos));
                 }
             }
             ItemType::Quantile => {
@@ -2813,7 +2843,6 @@ impl Evaluator {
                         &mut k_series,
                         ts,
                         &mut warnings,
-                        a.param.as_deref(),
                         a.pos_range,
                     )?;
                     let added = matrix_total_samples(&result) - prev_samples;
@@ -3088,7 +3117,6 @@ impl Evaluator {
             if !group.seen {
                 continue;
             }
-            result[i].drop_name |= group.drop_name;
             match op {
                 ItemType::Avg => {
                     if group.has_float && group.has_histogram {
@@ -3194,6 +3222,13 @@ impl Evaluator {
                 ));
             }
         }
+        for (series, group) in result.iter_mut().zip(&groups) {
+            if series.floats.last().is_some_and(|p| p.t == ts)
+                || series.histograms.last().is_some_and(|p| p.t == ts)
+            {
+                series.drop_name = group.drop_name;
+            }
+        }
         Ok(())
     }
 
@@ -3208,46 +3243,8 @@ impl Evaluator {
         k_series: &mut HashMap<usize, usize>,
         ts: i64,
         warnings: &mut Annotations,
-        param_expr: Option<&Expr>,
         agg_pos: PositionRange,
     ) -> Result<(), EngineError> {
-        if matches!(op, ItemType::TopK | ItemType::BottomK | ItemType::LimitK) {
-            if param.is_nan() {
-                return Err(EngineError::InvalidQuery(
-                    "Parameter value is NaN".to_string(),
-                ));
-            }
-            if param <= MIN_INT64_F64 {
-                return Err(EngineError::InvalidQuery(format!(
-                    "Scalar value {} underflows int64",
-                    super::value::format_go_float(param)
-                )));
-            }
-            if param >= MAX_INT64_F64 {
-                return Err(EngineError::InvalidQuery(format!(
-                    "Scalar value {} overflows int64",
-                    super::value::format_go_float(param)
-                )));
-            }
-            if param < 1.0 {
-                return Ok(());
-            }
-        }
-        if op == ItemType::LimitRatio {
-            if param.is_nan() {
-                return Err(EngineError::InvalidQuery("Ratio value is NaN".to_string()));
-            }
-            if param > 1.0 {
-                if let Some(pos) = param_expr.map(|e| e.position_range()) {
-                    warnings.add(annotations::invalid_ratio_warning(param, 1.0, pos));
-                }
-            }
-            if param < -1.0 {
-                if let Some(pos) = param_expr.map(|e| e.position_range()) {
-                    warnings.add(annotations::invalid_ratio_warning(param, -1.0, pos));
-                }
-            }
-        }
         let ratio = param.clamp(-1.0, 1.0);
         if op == ItemType::LimitRatio && param == 0.0 {
             return Ok(());
@@ -3439,10 +3436,9 @@ impl Evaluator {
             }
             let original_num_samples = self.current_samples;
             let mut temp_num_samples = self.current_samples;
-            let mut out_matrix: Matrix = Vec::new();
-            let mut index: HashMap<u64, (usize, i64)> = HashMap::new();
+            let mut out = SeriesAndTimestamps::default();
+            let mut call_annotations = annotations::CallAnnotations::default();
             let mut ts = self.start_timestamp;
-            let mut step = 0usize;
             while ts <= self.end_timestamp {
                 self.check_context()?;
                 self.current_samples = temp_num_samples;
@@ -3458,69 +3454,14 @@ impl Evaluator {
                     step_vecs.push(self.gather_accounted(v, ts)?);
                 }
                 let (result, annos) = call(&step_vecs, &[], &c.args, &mut enh);
-                warnings.merge(&annos);
+                call_annotations.merge_step(&annos, &mut warnings);
                 self.account_result_samples(total_samples(&result), &mut temp_num_samples)?;
-                if self.start_timestamp == self.end_timestamp {
-                    if !self.enable_delayed_name_removal && vector_contains_same_label_set(&result)
-                    {
-                        return Err(EngineError::InvalidQuery(
-                            "vector cannot contain metrics with the same labelset".to_string(),
-                        ));
-                    }
-                    for s in &result {
-                        let mut series = Series {
-                            metric: s.metric.clone(),
-                            floats: Vec::new(),
-                            histograms: Vec::new(),
-                            drop_name: s.drop_name,
-                        };
-                        if let Some(h) = &s.h {
-                            series.histograms.push(HPoint {
-                                t: ts,
-                                h: h.clone(),
-                            });
-                        } else {
-                            series.floats.push(FPoint { t: ts, f: s.f });
-                        }
-                        out_matrix.push(series);
-                    }
-                } else {
-                    for s in result {
-                        let hash = s.metric.hash();
-                        let idx = if let Some((idx, last_ts)) = index.get_mut(&hash) {
-                            if *last_ts == ts {
-                                return Err(EngineError::InvalidQuery(
-                                    "vector cannot contain metrics with the same labelset"
-                                        .to_string(),
-                                ));
-                            }
-                            *last_ts = ts;
-                            *idx
-                        } else {
-                            let idx = out_matrix.len();
-                            out_matrix.push(Series {
-                                metric: s.metric.clone(),
-                                floats: Vec::new(),
-                                histograms: Vec::new(),
-                                drop_name: s.drop_name,
-                            });
-                            index.insert(hash, (idx, ts));
-                            idx
-                        };
-                        if let Some(h) = s.h {
-                            out_matrix[idx].histograms.push(HPoint { t: ts, h });
-                        } else {
-                            out_matrix[idx].floats.push(FPoint { t: ts, f: s.f });
-                        }
-                    }
-                }
+                self.append_step_result(ts, result, &mut out)?;
                 ts += self.interval.max(1);
-                step += 1;
             }
-            let _ = step;
-            self.finish_range_eval(original_num_samples, &out_matrix);
+            self.finish_range_eval(original_num_samples, &out.matrix);
             self.current_samples = self.current_samples.saturating_sub(subquery_samples);
-            return Ok((Value::Matrix(out_matrix), warnings));
+            return Ok((Value::Matrix(out.matrix), warnings));
         }
         let idx = matrix_arg_index.unwrap_or(0);
         let (sel_range_ns, vs_anchored, vs_smoothed, vs_offset_ns, vs_timestamp, series_list) =
@@ -3581,7 +3522,8 @@ impl Evaluator {
         } else {
             0
         };
-        let _ = buffer_extra;
+        let buffer_range = sel_range_ns / 1_000_000 + buffer_extra;
+        let step_range = buffer_range.min(self.interval);
         let mut start_timestamps = if self.use_start_timestamps
             && matches!(name, "rate" | "irate" | "increase" | "resets")
         {
@@ -3602,7 +3544,7 @@ impl Evaluator {
                 sts.floats.clear();
                 sts.histograms.clear();
             }
-            let mut it = super::storage::ForwardChunkIterator::new(s.iterator());
+            let mut it = super::storage::ForwardChunkIterator::new(s.iterator(), buffer_range);
             let input_drop_name = s.drop_name();
             let series_drop_name =
                 (name != "last_over_time" && name != "first_over_time") || input_drop_name;
@@ -3724,6 +3666,7 @@ impl Evaluator {
                         ss.floats.push(FPoint { t: ts, f: sample.f });
                     }
                 }
+                it.reduce_delta(step_range);
                 ts += self.interval.max(1);
                 step += 1;
             }
@@ -3817,14 +3760,17 @@ impl Evaluator {
         let series_list = self.selector_storage(vs);
         let mut iterators: Vec<super::storage::LookbackChunkIterator> = Vec::new();
         for s in &series_list {
-            iterators.push(super::storage::LookbackChunkIterator::new(s.iterator()));
+            iterators.push(super::storage::LookbackChunkIterator::new(
+                s.iterator(),
+                self.lookback_delta_ms - 1,
+            ));
         }
         let is_start_ts = c.func.name == "start_timestamp";
         let emit_samples = !is_start_ts || self.use_start_timestamps;
         let need_st = is_start_ts && self.use_start_timestamps;
         let original_num_samples = self.current_samples;
         let mut temp_num_samples = self.current_samples;
-        let mut out_matrix: Matrix = Vec::new();
+        let mut out = SeriesAndTimestamps::default();
         let mut warnings = Annotations::new();
         let mut ts = self.start_timestamp;
         let mut step = 0usize;
@@ -3887,36 +3833,12 @@ impl Evaluator {
             let (result, annos) = call(&[vector], &[], &c.args, &mut enh);
             warnings.merge(&annos);
             self.account_result_samples(total_samples(&result), &mut temp_num_samples)?;
-            for s in result {
-                let mut found = false;
-                for series in &mut out_matrix {
-                    if series.metric == s.metric {
-                        if let Some(h) = s.h.clone() {
-                            series.histograms.push(HPoint { t: ts, h });
-                        } else {
-                            series.floats.push(FPoint { t: ts, f: s.f });
-                        }
-                        series.drop_name |= s.drop_name;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    let mut series = Series::new(s.metric.clone());
-                    series.drop_name = s.drop_name;
-                    if let Some(h) = s.h {
-                        series.histograms.push(HPoint { t: ts, h });
-                    } else {
-                        series.floats.push(FPoint { t: ts, f: s.f });
-                    }
-                    out_matrix.push(series);
-                }
-            }
+            self.append_step_result(ts, result, &mut out)?;
             ts += self.interval.max(1);
             step += 1;
         }
-        self.finish_range_eval(original_num_samples, &out_matrix);
-        Ok((Value::Matrix(out_matrix), warnings))
+        self.finish_range_eval(original_num_samples, &out.matrix);
+        Ok((Value::Matrix(out.matrix), warnings))
     }
 
     fn eval_label_replace(&mut self, c: &mut Call) -> Result<(Value, Annotations), EngineError> {
@@ -4016,319 +3938,134 @@ impl Evaluator {
         let (at_timestamp, offset_ms) = info_select_reference(&c.args.0[0]);
         let (value, warnings) = self.eval(&mut c.args.0[0])?;
         let matrix = into_matrix(value)?;
-        if matrix.is_empty() {
-            return Ok((Value::Matrix(matrix), warnings));
-        }
-        let data_labels_filter: Vec<LabelMatcher> = match c.args.0.get(1) {
+        let label_matchers = match c.args.0.get(1) {
             Some(Expr::VectorSelector(vs)) => vs.label_matchers.clone(),
-            Some(Expr::Paren(p)) => match p.expr.as_ref() {
-                Expr::VectorSelector(vs) => vs.label_matchers.clone(),
-                _ => Vec::new(),
-            },
             _ => Vec::new(),
         };
-        let mut name_matchers = Vec::new();
-        let mut data_matchers = Vec::new();
-        for matcher in &data_labels_filter {
-            if matcher.name == METRIC_NAME {
-                name_matchers.push(matcher.clone());
-            } else {
-                data_matchers.push(matcher.clone());
-            }
-        }
+        let (name_matchers, data_matchers): (Vec<_>, Vec<_>) = label_matchers
+            .into_iter()
+            .partition(|m| m.name == METRIC_NAME);
         let effective_name_matchers = info_effective_name_matchers(&name_matchers)?;
 
-        let mut ignore = HashSet::new();
-        for series in &matrix {
-            let name = get_metric_name(&series.metric);
-            if effective_name_matchers.iter().all(|m| m.matches(&name)) {
-                ignore.insert(series.metric.hash());
-            }
-        }
+        // Don't try to enrich info series.
+        let ignore: HashSet<u64> = matrix
+            .iter()
+            .filter(|s| {
+                let name = get_metric_name(&s.metric);
+                effective_name_matchers.iter().all(|m| m.matches(&name))
+            })
+            .map(|s| s.metric.hash())
+            .collect();
 
-        let mut fetched: Vec<Series> = Vec::new();
-        if !ignore.is_empty() || !matrix.is_empty() {
-            for identifying in info_identifying_matchers(&matrix, &ignore)? {
-                let mut matchers = identifying;
-                matchers.extend(data_matchers.iter().cloned());
-                matchers.extend(effective_name_matchers.iter().cloned());
-                let mut set = self
-                    .querier
-                    .as_ref()
-                    .ok_or_else(|| EngineError::Storage("no querier".to_string()))?
-                    .select_with_hints(
-                        false,
-                        &super::storage::SelectHints {
-                            start: info_select_hints_start(
-                                self.start_timestamp,
-                                self.lookback_delta_ms,
-                                at_timestamp,
-                                offset_ms,
-                            ),
-                            end: info_select_hints_end(
-                                self.end_timestamp,
-                                self.lookback_delta_ms,
-                                at_timestamp,
-                                offset_ms,
-                            ),
-                            step: self.interval,
-                            func: "info".to_string(),
-                            ..Default::default()
-                        },
-                        &matchers,
-                    );
-                if let Some(err) = set.err() {
-                    if let Ok(mut slot) = self.last_error_source.lock() {
-                        *slot = set.err_source();
-                    }
-                    return Err(EngineError::Storage(err));
-                }
-                while let Some(series) = set.next_arc() {
-                    let labels = series.labels().clone();
-                    let samples = read_all_samples(series.iterator()).map_err(|(err, src)| {
-                        if let Ok(mut slot) = self.last_error_source.lock() {
-                            *slot = src;
-                        }
-                        err
-                    })?;
-                    if samples.is_empty() {
-                        continue;
-                    }
-                    let mut floats = Vec::new();
-                    let mut histograms = Vec::new();
-                    for sample in samples {
-                        match sample.kind() {
-                            super::storage::SampleValueKind::Float => {
-                                floats.push(FPoint {
-                                    t: sample.t,
-                                    f: sample.f,
-                                });
-                            }
-                            _ => {
-                                return Err(EngineError::InvalidQuery(format!(
-                                    "info sample should be float: {labels}"
-                                )));
-                            }
-                        }
-                    }
-                    let _ = &mut histograms;
-                    fetched.push(Series {
-                        metric: labels,
-                        floats,
-                        histograms,
-                        drop_name: false,
-                    });
-                }
-                if let Some(err) = set.err() {
-                    if let Ok(mut slot) = self.last_error_source.lock() {
-                        *slot = set.err_source();
-                    }
-                    return Err(EngineError::Storage(err));
-                }
-            }
+        let mut info_series: Vec<Arc<dyn StorageSeriesTrait>> = Vec::new();
+        for mut matchers in info_identifying_matchers(&matrix, &ignore)? {
+            matchers.extend(data_matchers.iter().cloned());
+            matchers.extend(effective_name_matchers.iter().cloned());
+            self.select_info_series(at_timestamp, offset_ms, &matchers, &mut info_series)?;
         }
+        let info_matrix = self.eval_series(&info_series, offset_ms, true, at_timestamp)?;
+        let out = self.combine_with_info_series(&matrix, &info_matrix, &ignore, &data_matchers)?;
+        Ok((Value::Matrix(out), warnings))
+    }
 
-        let mut info_by_step: Vec<Vec<Sample>> = Vec::new();
+    fn select_info_series(
+        &self,
+        at_timestamp: Option<i64>,
+        offset_ms: i64,
+        matchers: &[LabelMatcher],
+        out: &mut Vec<Arc<dyn StorageSeriesTrait>>,
+    ) -> Result<(), EngineError> {
+        let set_error_source = |src| {
+            if let Ok(mut slot) = self.last_error_source.lock() {
+                *slot = src;
+            }
+        };
+        let mut set = self
+            .querier
+            .as_ref()
+            .ok_or_else(|| EngineError::Storage("no querier".to_string()))?
+            .select_with_hints(
+                false,
+                &super::storage::SelectHints {
+                    start: info_select_hints_start(
+                        self.start_timestamp,
+                        self.lookback_delta_ms,
+                        at_timestamp,
+                        offset_ms,
+                    ),
+                    end: info_select_hints_end(
+                        self.end_timestamp,
+                        self.lookback_delta_ms,
+                        at_timestamp,
+                        offset_ms,
+                    ),
+                    step: self.interval,
+                    func: "info".to_string(),
+                    ..Default::default()
+                },
+                matchers,
+            );
+        while let Some(series) = set.next_arc() {
+            let samples = read_all_samples(series.iterator()).map_err(|(err, src)| {
+                set_error_source(src);
+                err
+            })?;
+            out.push(Arc::new(StorageSeries::new(
+                series.labels().clone(),
+                samples,
+            )));
+        }
+        if let Some(err) = set.err() {
+            set_error_source(set.err_source());
+            return Err(EngineError::Storage(err));
+        }
+        Ok(())
+    }
+
+    fn combine_with_info_series(
+        &mut self,
+        matrix: &Matrix,
+        info_matrix: &Matrix,
+        ignore: &HashSet<u64>,
+        data_matchers: &[LabelMatcher],
+    ) -> Result<Matrix, EngineError> {
+        let info_names: BTreeSet<String> = info_matrix
+            .iter()
+            .map(|s| get_metric_name(&s.metric))
+            .collect();
+        let original_num_samples = self.current_samples;
+        let mut temp_num_samples = self.current_samples;
+        let base_samples = value_to_samples(Value::Matrix(matrix.clone()));
+        let info_samples = value_to_samples(Value::Matrix(info_matrix.clone()));
+        let mut out = SeriesAndTimestamps::default();
         let mut ts = self.start_timestamp;
         while ts <= self.end_timestamp {
-            let lookup_ts = at_timestamp.unwrap_or(ts) - offset_ms;
-            let mut vector = Vec::new();
-            for series in &fetched {
-                let mut found: Option<&FPoint> = None;
-                for point in &series.floats {
-                    if point.t > lookup_ts {
-                        break;
-                    }
-                    found = Some(point);
-                }
-                if let Some(point) = found {
-                    if is_stale_nan(point.f) {
-                        continue;
-                    }
-                    if point.t > lookup_ts - self.lookback_delta_ms {
-                        vector.push(Sample {
-                            metric: series.metric.clone(),
-                            t: point.t,
-                            f: point.t as f64,
-                            h: None,
-                            drop_name: false,
-                        });
-                    }
-                }
+            self.check_context()?;
+            self.current_samples = temp_num_samples;
+            let base = self.gather_accounted(&base_samples, ts)?;
+            let info = self.gather_accounted(&info_samples, ts)?;
+            let result = combine_with_info_vector(base, info, ignore, &info_names, data_matchers)?;
+            self.account_result_samples(total_samples(&result), &mut temp_num_samples)?;
+            for sample in result {
+                out.append(ts, sample)?;
             }
-            info_by_step.push(vector);
             ts += self.interval.max(1);
         }
-
-        let mut base_by_step = Vec::new();
-        let mut ts = self.start_timestamp;
-        while ts <= self.end_timestamp {
-            let mut vector = Vec::new();
-            for series in &matrix {
-                for point in &series.floats {
-                    if point.t == ts {
-                        vector.push(Sample {
-                            metric: series.metric.clone(),
-                            t: ts,
-                            f: point.f,
-                            h: None,
-                            drop_name: series.drop_name,
-                        });
-                    }
-                }
-                for point in &series.histograms {
-                    if point.t == ts {
-                        vector.push(Sample::histogram(
-                            series.metric.clone(),
-                            ts,
-                            point.h.clone(),
-                        ));
-                        if let Some(last) = vector.last_mut() {
-                            last.drop_name = series.drop_name;
-                        }
-                    }
-                }
-            }
-            base_by_step.push(vector);
-            ts += self.interval.max(1);
-        }
-
-        let mut out_matrix: Matrix = Vec::new();
-        for (step, base_vector) in base_by_step.iter().enumerate() {
-            let info_vector = &info_by_step[step];
-            let mut info_sigs: HashMap<Vec<u8>, Sample> = HashMap::new();
-            for sample in info_vector {
-                let name = get_metric_name(&sample.metric);
-                let sig = info_ident_signature(&sample.metric, &name);
-                match info_sigs.get(&sig) {
-                    Some(existing) if (existing.f as i64) > (sample.f as i64) => {}
-                    Some(existing) if (existing.f as i64) < (sample.f as i64) => {
-                        info_sigs.insert(sig, sample.clone());
-                    }
-                    Some(_) => {
-                        return Err(EngineError::InvalidQuery(format!(
-                            "found duplicate series for info metric: existing {} @ {}, new {} @ {}",
-                            sample.metric, sample.f, sample.metric, sample.f
-                        )));
-                    }
-                    None => {
-                        info_sigs.insert(sig, sample.clone());
-                    }
-                }
-            }
-            for base in base_vector {
-                if ignore.contains(&base.metric.hash()) {
-                    out_matrix.push(Series {
-                        metric: base.metric.clone(),
-                        floats: if base.h.is_none() {
-                            vec![FPoint {
-                                t: base.t,
-                                f: base.f,
-                            }]
-                        } else {
-                            Vec::new()
-                        },
-                        histograms: base
-                            .h
-                            .clone()
-                            .map(|h| vec![HPoint { t: base.t, h }])
-                            .unwrap_or_default(),
-                        drop_name: base.drop_name,
-                    });
-                    continue;
-                }
-                let mut builder = LabelsBuilder::new(base.metric.clone());
-                let mut matched = false;
-                let mut extra_labels: Vec<(String, String)> = Vec::new();
-                let mut seen_names = HashSet::new();
-                for info in info_vector.iter() {
-                    let info_name = get_metric_name(&info.metric);
-                    if !seen_names.insert(info_name.clone()) {
-                        continue;
-                    }
-                    let sig = info_ident_signature(&base.metric, &info_name);
-                    let Some(info) = info_sigs.get(&sig) else {
-                        continue;
-                    };
-                    matched = true;
-                    for (name, value) in info.metric.iter() {
-                        if name == METRIC_NAME
-                            || name == "instance"
-                            || name == "job"
-                            || name == "__type__"
-                            || name == "__unit__"
-                        {
-                            continue;
-                        }
-                        if !data_matchers.is_empty()
-                            && !data_matchers.iter().any(|m| m.name == name)
-                        {
-                            continue;
-                        }
-                        if let Some(base_value) = base.metric.iter().find(|(n, _)| *n == name) {
-                            if name == "data" {
-                                continue;
-                            }
-                            if !base_value.1.is_empty() && base_value.1 != value {
-                                return Err(EngineError::InvalidQuery(format!(
-                                    "conflicting label: {name}"
-                                )));
-                            }
-                            continue;
-                        }
-                        if let Some(existing) = extra_labels.iter().find(|(n, _)| n == name) {
-                            if existing.1 != value {
-                                return Err(EngineError::InvalidQuery(format!(
-                                    "conflicting label: {name}"
-                                )));
-                            }
-                            continue;
-                        }
-                        extra_labels.push((name.to_string(), value.to_string()));
-                    }
-                }
-                for (name, value) in &extra_labels {
-                    builder.set(name, value);
-                }
-                if !matched {
-                    let all_match_empty = data_matchers.iter().all(|m| m.matches(""));
-                    if !all_match_empty {
-                        continue;
-                    }
-                }
-                let metric = builder.labels();
-                let mut out = Series::new(metric);
-                out.drop_name = base.drop_name;
-                if let Some(h) = &base.h {
-                    out.histograms.push(HPoint {
-                        t: base.t,
-                        h: h.clone(),
-                    });
-                } else {
-                    out.floats.push(FPoint {
-                        t: base.t,
-                        f: base.f,
-                    });
-                }
-                out_matrix.push(out);
-            }
-        }
-        if !self.enable_delayed_name_removal {
-            out_matrix = merge_series_with_same_labelset(out_matrix)?;
-        }
-        Ok((Value::Matrix(out_matrix), warnings))
+        self.finish_range_eval(original_num_samples, &out.matrix);
+        Ok(out.matrix)
     }
 
     fn eval_series(
         &mut self,
-        vs: &mut VectorSelector,
+        series_list: &[Arc<dyn StorageSeriesTrait>],
+        offset_ms: i64,
+        record_orig_t: bool,
         at_timestamp: Option<i64>,
     ) -> Result<Matrix, EngineError> {
-        let series_list = self.selector_storage(vs);
         let mut mat = Vec::new();
-        let offset_ms = vs.offset_ns / 1_000_000;
-        for s in &series_list {
-            let mut lookback_it = super::storage::LookbackChunkIterator::new(s.iterator());
+        for s in series_list {
+            let mut lookback_it =
+                super::storage::LookbackChunkIterator::new(s.iterator(), self.lookback_delta_ms);
             let mut ss = Series::new(s.labels().clone());
             let mut ts = self.start_timestamp;
             let mut step = 0usize;
@@ -4343,6 +4080,12 @@ impl Evaluator {
                 )?;
                 if ok {
                     if let Some(h) = h {
+                        if record_orig_t {
+                            return Err(EngineError::InvalidQuery(format!(
+                                "this should be an info metric, with float samples: {}",
+                                ss.metric
+                            )));
+                        }
                         let point = HPoint { t: ts, h };
                         let size = point.size() as i64;
                         self.stats.add_samples_at_step(step, size);
@@ -4350,7 +4093,7 @@ impl Evaluator {
                         self.consume_samples(size)?;
                         ss.histograms.push(point);
                     } else {
-                        let value = if false { orig_t as f64 } else { f };
+                        let value = if record_orig_t { orig_t as f64 } else { f };
                         self.stats.add_samples_at_step(step, 1);
                         self.stats.add_samples_read_at_step(step, 1);
                         self.consume_samples(1)?;
@@ -4402,7 +4145,8 @@ impl Evaluator {
         let _ = retrieve_start_timestamps;
         let mut matrix = Vec::new();
         for s in &series_list {
-            let mut it = s.iterator();
+            let mut it =
+                super::storage::ForwardChunkIterator::new(s.iterator(), maxt_eff - mint_eff);
             let mut floats = Vec::new();
             let mut histograms = Vec::new();
             let mut sts = if retrieve_start_timestamps {
@@ -4412,7 +4156,7 @@ impl Evaluator {
             };
             let (f, h, _st) = matrix_iter_slice(
                 self,
-                &mut *it,
+                &mut it,
                 mint_eff,
                 maxt_eff,
                 &mut floats,
@@ -4474,18 +4218,21 @@ impl Evaluator {
         let offset_ms = vs.offset_ns / 1_000_000;
         let mut matrix = Vec::new();
         for s in &series_list {
-            let mut it = s.iterator();
+            let mut it = super::storage::ForwardChunkIterator::new(
+                s.iterator(),
+                self.end_timestamp - self.start_timestamp + 2 * self.lookback_delta_ms,
+            );
+            let mut floats = Vec::new();
+            let mut histograms = Vec::new();
             let mut ss = Series::new(s.labels().clone());
             let mut ts = self.start_timestamp;
             while ts <= self.end_timestamp {
                 let data_ts = ts - offset_ms;
                 let mint = data_ts - self.lookback_delta_ms;
                 let maxt = data_ts + self.lookback_delta_ms;
-                let mut floats = Vec::new();
-                let mut histograms = Vec::new();
                 let (f, h, _) = matrix_iter_slice(
                     self,
-                    &mut *it,
+                    &mut it,
                     mint,
                     maxt,
                     &mut floats,
@@ -4738,9 +4485,7 @@ impl Evaluator {
                                 .iter()
                                 .any(|p| s.histograms.iter().any(|q| q.t == p.t))
                         {
-                            return Err(EngineError::InvalidQuery(
-                                "vector cannot contain metrics with the same labelset".to_string(),
-                            ));
+                            return Err(duplicate_labelset_error());
                         }
                         existing.floats.append(&mut s.floats);
                         existing.histograms.append(&mut s.histograms);
@@ -4760,9 +4505,7 @@ impl Evaluator {
                     }
                 }
                 if vector_contains_same_label_set(&vec) {
-                    return Err(EngineError::InvalidQuery(
-                        "vector cannot contain metrics with the same labelset".to_string(),
-                    ));
+                    return Err(duplicate_labelset_error());
                 }
                 Ok(Value::Vector(vec))
             }
@@ -4935,7 +4678,18 @@ fn changes_metric_schema(op: ItemType) -> bool {
     )
 }
 
-fn drop_metadata_labels(metric: &Labels) -> Labels {
+pub(super) fn drop_metadata_labels(metric: &Labels) -> Labels {
+    // DropReserved in labels_stringlabels.go indexes the first byte of the label name, which panics
+    // on the empty name that histogram_quantiles can create. `exec` returns the panic as an error.
+    if metric
+        .iter()
+        .next()
+        .is_some_and(|(name, _)| name.is_empty())
+    {
+        std::panic::resume_unwind(Box::new(EngineError::Other(
+            "unexpected error: runtime error: index out of range [0] with length 0".to_string(),
+        )));
+    }
     metric.drop_reserved(|name| name == METRIC_NAME || name == "__type__" || name == "__unit__")
 }
 
@@ -4996,8 +4750,118 @@ fn match_labels(metric: &Labels, on: bool, names: &[String]) -> Labels {
     }
 }
 
-fn scalar_binop(op: ItemType, lhs: f64, rhs: f64) -> f64 {
-    match op {
+fn duplicate_labelset_error() -> EngineError {
+    EngineError::InvalidQuery("vector cannot contain metrics with the same labelset".to_string())
+}
+
+/// Go's map of `seriesAndTimestamp`: the output series of a range evaluation by label hash, each
+/// with the step it last got a sample at.
+#[derive(Default)]
+struct SeriesAndTimestamps {
+    matrix: Matrix,
+    index: HashMap<u64, (usize, i64)>,
+}
+
+impl SeriesAndTimestamps {
+    fn append(&mut self, ts: i64, sample: Sample) -> Result<(), EngineError> {
+        match self.index.entry(sample.metric.hash()) {
+            Entry::Occupied(mut entry) => {
+                let (i, last_ts) = entry.get_mut();
+                if *last_ts == ts {
+                    return Err(duplicate_labelset_error());
+                }
+                *last_ts = ts;
+                match sample.h {
+                    Some(h) => self.matrix[*i].histograms.push(HPoint { t: ts, h }),
+                    None => self.matrix[*i].floats.push(FPoint { t: ts, f: sample.f }),
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((self.matrix.len(), ts));
+                self.matrix.push(Series::from_sample(ts, sample));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Combines the base and info samples of one step. The value of an info sample is its original
+/// timestamp.
+fn combine_with_info_vector(
+    base: Vector,
+    info: Vector,
+    ignore: &HashSet<u64>,
+    info_names: &BTreeSet<String>,
+    data_matchers: &[LabelMatcher],
+) -> Result<Vector, EngineError> {
+    let mut out = Vec::new();
+    if base.is_empty() {
+        return Ok(out);
+    }
+    let mut by_signature: HashMap<Vec<u8>, Sample> = HashMap::new();
+    for sample in info {
+        let sig = info_ident_signature(&sample.metric, &get_metric_name(&sample.metric));
+        match by_signature.entry(sig) {
+            Entry::Occupied(mut entry) => {
+                let (existing_t, t) = (entry.get().f as i64, sample.f as i64);
+                if existing_t == t {
+                    return Err(EngineError::InvalidQuery(format!(
+                        "found duplicate series for info metric: existing {} @ {existing_t}, new {} @ {t}",
+                        entry.get().metric, sample.metric
+                    )));
+                }
+                if existing_t < t {
+                    entry.insert(sample);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(sample);
+            }
+        }
+    }
+    for mut sample in base {
+        if ignore.contains(&sample.metric.hash()) {
+            out.push(sample);
+            continue;
+        }
+        let mut info_labels: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut matched = false;
+        for name in info_names {
+            let Some(info) = by_signature.get(&info_ident_signature(&sample.metric, name)) else {
+                continue;
+            };
+            matched = true;
+            for (name, value) in info.metric.iter() {
+                if matches!(name, METRIC_NAME | "__type__" | "__unit__")
+                    || (!data_matchers.is_empty() && !data_matchers.iter().any(|m| m.name == name))
+                {
+                    continue;
+                }
+                if info_labels.get(name).is_some_and(|v| *v != value) {
+                    return Err(EngineError::InvalidQuery(format!(
+                        "conflicting label: {name}"
+                    )));
+                }
+                if !sample.metric.has(name) {
+                    info_labels.insert(name, value);
+                }
+            }
+        }
+        if !matched && !data_matchers.iter().all(|m| m.matches("")) {
+            continue;
+        }
+        let mut builder = LabelsBuilder::new(sample.metric.clone());
+        for (name, value) in info_labels {
+            builder.set(name, value);
+        }
+        sample.metric = builder.labels();
+        out.push(sample);
+    }
+    Ok(out)
+}
+
+fn scalar_binop(op: ItemType, lhs: f64, rhs: f64) -> Result<f64, EngineError> {
+    Ok(match op {
         ItemType::Add => lhs + rhs,
         ItemType::Sub => lhs - rhs,
         ItemType::Mul => lhs * rhs,
@@ -5018,8 +4882,12 @@ fn scalar_binop(op: ItemType, lhs: f64, rhs: f64) -> f64 {
         ItemType::Lss => bool_to_float(lhs < rhs),
         ItemType::Gte => bool_to_float(lhs >= rhs),
         ItemType::Lte => bool_to_float(lhs <= rhs),
-        _ => f64::NAN,
-    }
+        _ => {
+            return Err(EngineError::InvalidQuery(format!(
+                "operator \"{op}\" not allowed for Scalar operations"
+            )))
+        }
+    })
 }
 
 fn bitwise_binop(op: ItemType, lhs: f64, rhs: f64) -> f64 {
@@ -5062,6 +4930,14 @@ fn go_fmt_f(v: f64) -> String {
     }
 }
 
+/// The result of Go's `vectorElemBinop`: `Failed` has a non-nil `err`, and still carries a result
+/// if that is only a warning. `Drop` is `keep == false`.
+enum ElemBinop {
+    Keep(Sample),
+    Drop,
+    Failed(Option<Sample>),
+}
+
 fn vector_elem_binop(
     op: ItemType,
     lhs: &Sample,
@@ -5069,7 +4945,7 @@ fn vector_elem_binop(
     return_bool: bool,
     warnings: &mut Annotations,
     pos: PositionRange,
-) -> Result<Option<Sample>, EngineError> {
+) -> Result<ElemBinop, EngineError> {
     if lhs.h.is_some() && rhs.h.is_some() {
         let default_hist = FloatHistogram::default();
         let lh = lhs.h.as_ref().unwrap_or(&default_hist);
@@ -5094,7 +4970,7 @@ fn vector_elem_binop(
                                 },
                             ));
                         }
-                        if nhcb {
+                        if nhcb && !collision {
                             warnings.add(annotations::mismatched_custom_buckets_histograms_info(
                                 pos,
                                 if op == ItemType::Add {
@@ -5108,20 +4984,26 @@ fn vector_elem_binop(
                         if op == ItemType::Sub {
                             result.counter_reset_hint = CounterResetHint::GaugeType;
                         }
-                        Ok(Some(Sample {
+                        result.compact(0);
+                        let sample = Sample {
                             metric: lhs.metric.clone(),
                             t: lhs.t,
                             f: 0.0,
                             h: Some(result),
                             drop_name: lhs.drop_name,
-                        }))
+                        };
+                        Ok(if collision {
+                            ElemBinop::Failed(Some(sample))
+                        } else {
+                            ElemBinop::Keep(sample)
+                        })
                     }
                     Err(err) if err.kind == HistogramErrorKind::IncompatibleSchema => {
                         warnings.add(annotations::incompatible_bucket_layout_in_binop_warning(
                             &op.to_string(),
                             pos,
                         ));
-                        Ok(None)
+                        Ok(ElemBinop::Failed(None))
                     }
                     Err(err) => Err(EngineError::InvalidQuery(err.to_string())),
                 }
@@ -5142,13 +5024,13 @@ fn vector_elem_binop(
                     "histogram",
                     pos,
                 ));
-                Ok(None)
+                Ok(ElemBinop::Failed(None))
             }
             ItemType::Eqlc | ItemType::Neq => {
                 let eq = lh.prom_equals(rh);
                 let keep = if op == ItemType::Eqlc { eq } else { !eq };
                 if return_bool {
-                    Ok(Some(Sample {
+                    Ok(ElemBinop::Keep(Sample {
                         metric: lhs.metric.clone(),
                         t: lhs.t,
                         f: bool_to_float(keep),
@@ -5156,9 +5038,9 @@ fn vector_elem_binop(
                         drop_name: false,
                     }))
                 } else if keep {
-                    Ok(Some(lhs.clone()))
+                    Ok(ElemBinop::Keep(lhs.clone()))
                 } else {
-                    Ok(None)
+                    Ok(ElemBinop::Drop)
                 }
             }
             ItemType::Gtr | ItemType::Lss | ItemType::Gte | ItemType::Lte => {
@@ -5168,7 +5050,7 @@ fn vector_elem_binop(
                     "histogram",
                     pos,
                 ));
-                Ok(None)
+                Ok(ElemBinop::Failed(None))
             }
             _ => Err(EngineError::InvalidQuery(
                 "binary operator not supported for native histograms".to_string(),
@@ -5190,7 +5072,7 @@ fn vector_elem_binop(
                 },
                 pos,
             ));
-            return Ok(None);
+            return Ok(ElemBinop::Failed(None));
         }
         let histogram_lhs = lhs.h.is_some();
         let (hist, scalar) = if histogram_lhs {
@@ -5231,7 +5113,7 @@ fn vector_elem_binop(
             };
             result.h = Some(h);
             result.f = 0.0;
-            return Ok(Some(result));
+            return Ok(ElemBinop::Keep(result));
         }
         warnings.add(annotations::incompatible_types_in_binop_info(
             if histogram_lhs { "histogram" } else { "float" },
@@ -5239,7 +5121,7 @@ fn vector_elem_binop(
             if histogram_lhs { "float" } else { "histogram" },
             pos,
         ));
-        Ok(None)
+        Ok(ElemBinop::Failed(None))
     } else {
         if matches!(op, ItemType::TrimUpper | ItemType::TrimLower) {
             warnings.add(annotations::incompatible_types_in_binop_info(
@@ -5248,14 +5130,14 @@ fn vector_elem_binop(
                 "float",
                 pos,
             ));
-            return Ok(None);
+            return Ok(ElemBinop::Failed(None));
         }
         let l = lhs.f;
         let r = rhs.f;
         if op.is_comparison_operator() {
             let keep = compare(op, l, r);
             if return_bool {
-                Ok(Some(Sample {
+                Ok(ElemBinop::Keep(Sample {
                     metric: lhs.metric.clone(),
                     t: lhs.t,
                     f: bool_to_float(keep),
@@ -5263,15 +5145,15 @@ fn vector_elem_binop(
                     drop_name: false,
                 }))
             } else if keep {
-                Ok(Some(lhs.clone()))
+                Ok(ElemBinop::Keep(lhs.clone()))
             } else {
-                Ok(None)
+                Ok(ElemBinop::Drop)
             }
         } else {
-            Ok(Some(Sample {
+            Ok(ElemBinop::Keep(Sample {
                 metric: lhs.metric.clone(),
                 t: lhs.t,
-                f: scalar_binop(op, l, r),
+                f: scalar_binop(op, l, r)?,
                 h: None,
                 drop_name: false,
             }))
@@ -5477,9 +5359,7 @@ fn merge_series_with_same_labelset(matrix: Matrix) -> Result<Matrix, EngineError
         if series.floats.windows(2).any(|w| w[0].t == w[1].t)
             || series.histograms.windows(2).any(|w| w[0].t == w[1].t)
         {
-            return Err(EngineError::InvalidQuery(
-                "vector cannot contain metrics with the same labelset".to_string(),
-            ));
+            return Err(duplicate_labelset_error());
         }
         let mut fi = 0;
         let mut hi = 0;
@@ -5612,8 +5492,8 @@ impl FParams {
                 series: None,
                 const_value: 0.0,
                 is_constant: false,
-                min_value: f64::MAX,
-                max_value: -f64::MAX,
+                min_value: 0.0,
+                max_value: 0.0,
                 has_any_nan: false,
                 index: 0,
             });
@@ -5626,9 +5506,9 @@ impl FParams {
             return Ok(Self {
                 series: None,
                 const_value: 0.0,
-                is_constant,
-                min_value: f64::MAX,
-                max_value: -f64::MAX,
+                is_constant: false,
+                min_value: 0.0,
+                max_value: 0.0,
                 has_any_nan: false,
                 index: 0,
             });
@@ -5656,8 +5536,8 @@ impl FParams {
             });
         }
         for f in &series.floats {
-            min_value = min_value.min(f.f);
-            max_value = max_value.max(f.f);
+            min_value = mimir_common::math_util::go_min(min_value, f.f);
+            max_value = mimir_common::math_util::go_max(max_value, f.f);
             if f.f.is_nan() {
                 has_any_nan = true;
             }
@@ -5688,7 +5568,7 @@ impl FParams {
 }
 
 fn vector_selector_single(
-    it: &mut dyn ChunkIterator,
+    it: &mut super::storage::LookbackChunkIterator,
     offset_ms: i64,
     ts: i64,
     lookback_delta_ms: i64,
@@ -5717,34 +5597,11 @@ fn vector_selector_single(
             let s = it.at();
             st = s.st;
             t = s.t;
-            h = it.at_float_histogram();
+            h = s.fh;
         }
     }
     if kind == super::storage::SampleValueKind::None || t > ref_time {
-        let mut prev = it.peek_prev();
-        if prev.is_none() {
-            // Unwrapped test iterators don't track their previous sample.
-            let mut probe_kind = it.seek(i64::MIN);
-            while probe_kind != super::storage::SampleValueKind::None {
-                let mut sample = it.at();
-                if sample.t > ref_time {
-                    break;
-                }
-                if matches!(
-                    probe_kind,
-                    super::storage::SampleValueKind::Histogram
-                        | super::storage::SampleValueKind::FloatHistogram
-                ) {
-                    sample.fh = it
-                        .at_float_histogram()
-                        .or_else(|| sample.h.as_ref().map(|h| h.to_float()));
-                    sample.h = None;
-                }
-                prev = Some(sample);
-                probe_kind = it.next();
-            }
-        }
-        let Some(s) = prev else {
+        let Some(s) = it.peek_prev() else {
             return Ok((0, 0, 0.0, None, false));
         };
         if s.t <= ref_time - lookback_delta_ms {
@@ -5772,7 +5629,7 @@ fn vector_selector_single(
 #[allow(clippy::too_many_arguments)]
 fn matrix_iter_slice(
     ev: &mut Evaluator,
-    it: &mut dyn ChunkIterator,
+    it: &mut super::storage::ForwardChunkIterator,
     mint: i64,
     maxt: i64,
     floats: &mut Vec<FPoint>,
@@ -5813,7 +5670,7 @@ fn matrix_iter_slice(
     let mut st = start_timestamps;
     let mut last_float_t = floats.last().map(|f| f.t).unwrap_or(mint);
     let mut last_hist_t = histograms.last().map(|h| h.t).unwrap_or(mint);
-    let mut kind = it.seek(mint);
+    let mut kind = it.seek_window(mint, maxt);
     if kind == super::storage::SampleValueKind::None {
         if let Some(err) = it.err() {
             return Err(EngineError::Storage(err));
@@ -5960,128 +5817,108 @@ fn extend_floats(
     out
 }
 
-fn set_offset_for_at_modifier(_eval_time: i64, expr: &mut Expr) {
-    fn walk(expr: &mut Expr, eval_time: i64) {
+fn set_offset_for_at_modifier(eval_time: i64, expr: &mut Expr) {
+    fn get_offset(
+        eval_time: i64,
+        timestamp: Option<i64>,
+        original_offset_ns: i64,
+        subq_offset_ns: i64,
+        subq_ts: Option<i64>,
+    ) -> i64 {
+        let Some(ts) = timestamp else {
+            return original_offset_ns;
+        };
+        let mut subq_offset_ns = subq_offset_ns;
+        if let Some(subq_ts) = subq_ts {
+            subq_offset_ns += (eval_time - subq_ts) * 1_000_000;
+        }
+        original_offset_ns + (eval_time - ts) * 1_000_000 - subq_offset_ns
+    }
+
+    fn walk(expr: &mut Expr, eval_time: i64, subq_offset_ns: i64, subq_ts: Option<i64>) {
         match expr {
             Expr::VectorSelector(vs) => {
-                if let Some(ts) = vs.timestamp {
-                    vs.offset_ns = vs.original_offset_ns + (eval_time - ts) * 1_000_000;
-                } else {
-                    vs.offset_ns = vs.original_offset_ns;
-                }
+                vs.offset_ns = get_offset(
+                    eval_time,
+                    vs.timestamp,
+                    vs.original_offset_ns,
+                    subq_offset_ns,
+                    subq_ts,
+                );
             }
-            Expr::MatrixSelector(m) => walk(&mut m.vector_selector, eval_time),
+            Expr::MatrixSelector(m) => {
+                walk(&mut m.vector_selector, eval_time, subq_offset_ns, subq_ts)
+            }
             Expr::Subquery(s) => {
-                if let Some(ts) = s.timestamp {
-                    s.offset_ns = s.original_offset_ns + (eval_time - ts) * 1_000_000;
-                } else {
-                    s.offset_ns = s.original_offset_ns;
-                }
-                walk(&mut s.expr, eval_time);
+                s.offset_ns = get_offset(
+                    eval_time,
+                    s.timestamp,
+                    s.original_offset_ns,
+                    subq_offset_ns,
+                    subq_ts,
+                );
+                let (child_offset_ns, child_ts) = match s.timestamp {
+                    Some(ts) => (s.original_offset_ns, Some(ts)),
+                    None => (subq_offset_ns + s.original_offset_ns, subq_ts),
+                };
+                walk(&mut s.expr, eval_time, child_offset_ns, child_ts);
             }
-            Expr::Paren(p) => walk(&mut p.expr, eval_time),
-            Expr::Unary(u) => walk(&mut u.expr, eval_time),
+            Expr::Paren(p) => walk(&mut p.expr, eval_time, subq_offset_ns, subq_ts),
+            Expr::Unary(u) => walk(&mut u.expr, eval_time, subq_offset_ns, subq_ts),
             Expr::Binary(b) => {
-                walk(&mut b.lhs, eval_time);
-                walk(&mut b.rhs, eval_time);
+                walk(&mut b.lhs, eval_time, subq_offset_ns, subq_ts);
+                walk(&mut b.rhs, eval_time, subq_offset_ns, subq_ts);
             }
             Expr::Aggregate(a) => {
                 if let Some(e) = &mut a.expr {
-                    walk(e, eval_time);
+                    walk(e, eval_time, subq_offset_ns, subq_ts);
                 }
                 if let Some(p) = &mut a.param {
-                    walk(p, eval_time);
+                    walk(p, eval_time, subq_offset_ns, subq_ts);
                 }
             }
             Expr::Call(c) => {
                 for arg in &mut c.args.0 {
-                    walk(arg, eval_time);
+                    walk(arg, eval_time, subq_offset_ns, subq_ts);
                 }
             }
-            Expr::StepInvariant(s) => walk(&mut s.expr, eval_time),
+            Expr::StepInvariant(s) => walk(&mut s.expr, eval_time, subq_offset_ns, subq_ts),
             _ => {}
         }
     }
-    walk(expr, _eval_time);
+    walk(expr, eval_time, 0, None);
 }
 
 fn detect_histogram_stats_decoding(expr: &mut Expr) {
-    const STATS_FUNCS: &[&str] = &[
-        "histogram_count",
-        "histogram_sum",
-        "histogram_avg",
-        "timestamp",
-        "start_timestamp",
-        "absent",
-    ];
-    const SAFE_FUNCS: &[&str] = &[
-        "rate",
-        "increase",
-        "irate",
-        "delta",
-        "idelta",
-        "sum_over_time",
-        "avg_over_time",
-        "first_over_time",
-        "last_over_time",
-        "count_over_time",
-        "present_over_time",
-        "absent_over_time",
-        "ts_of_first_over_time",
-        "ts_of_last_over_time",
-        "label_replace",
-        "label_join",
-        "sort_by_label",
-        "sort_by_label_desc",
-        "info",
-    ];
-
     fn can_skip(path: &[Expr]) -> bool {
-        let mut stats_func_found = false;
+        let mut skip = false;
         for node in path.iter().rev() {
-            if matches!(node, Expr::Subquery(_)) {
-                return false;
-            }
-            if stats_func_found {
-                continue;
-            }
             match node {
-                Expr::Call(c) => {
-                    if STATS_FUNCS.contains(&c.func.name.as_str()) {
-                        stats_func_found = true;
-                        continue;
-                    }
-                    if !SAFE_FUNCS.contains(&c.func.name.as_str()) {
-                        return false;
-                    }
+                Expr::Subquery(_) => return false,
+                Expr::Call(c) => match c.func.name.as_str() {
+                    "histogram_count" | "histogram_sum" | "histogram_avg" | "timestamp"
+                    | "start_timestamp" | "absent" => skip = true,
+                    "histogram_quantile"
+                    | "histogram_quantiles"
+                    | "histogram_fraction"
+                    | "histogram_stddev"
+                    | "histogram_stdvar"
+                    | "changes" => return false,
+                    _ => {}
+                },
+                Expr::Aggregate(a) if a.op == ItemType::CountValues => return false,
+                Expr::Binary(b)
+                    if matches!(
+                        b.op,
+                        ItemType::TrimUpper | ItemType::TrimLower | ItemType::Eqlc | ItemType::Neq
+                    ) =>
+                {
+                    return false
                 }
-                Expr::Aggregate(a) => match a.op {
-                    ItemType::Sum
-                    | ItemType::Avg
-                    | ItemType::Count
-                    | ItemType::Group
-                    | ItemType::LimitK
-                    | ItemType::LimitRatio => {}
-                    _ => return false,
-                },
-                Expr::Binary(b) => match b.op {
-                    ItemType::Add
-                    | ItemType::Sub
-                    | ItemType::Mul
-                    | ItemType::Div
-                    | ItemType::Land
-                    | ItemType::Lor
-                    | ItemType::Lunless => {}
-                    _ => return false,
-                },
-                Expr::Paren(_)
-                | Expr::Unary(_)
-                | Expr::StepInvariant(_)
-                | Expr::MatrixSelector(_) => {}
-                _ => return false,
+                _ => {}
             }
         }
-        stats_func_found
+        skip
     }
 
     fn walk(expr: &mut Expr, path: &mut [Expr]) {
@@ -6141,7 +5978,10 @@ pub fn preprocess_expr(
     fold_query_context_functions(&mut expr, start, end, step);
     let start_ms = system_time_to_ms(start);
     let end_ms = system_time_to_ms(end);
-    resolve_durations(&mut expr, step, end_ms.saturating_sub(start_ms))?;
+    let query_range = Duration::from_millis(end_ms.saturating_sub(start_ms).max(0) as u64);
+    super::durations::DurationVisitor::new(step, query_range)
+        .visit(&mut expr)
+        .map_err(EngineError::InvalidQuery)?;
     resolve_start_end(&mut expr, start_ms, end_ms);
     let _ = enable_at_modifier;
     let _ = enable_negative_offset;
@@ -6216,139 +6056,6 @@ fn fold_query_context_functions(
         Expr::Paren(p) => fold_query_context_functions(&mut p.expr, start, end, step),
         Expr::Subquery(s) => fold_query_context_functions(&mut s.expr, start, end, step),
         _ => {}
-    }
-}
-
-fn resolve_durations(
-    expr: &mut Expr,
-    step: Duration,
-    query_range_ms: i64,
-) -> Result<(), EngineError> {
-    match expr {
-        Expr::VectorSelector(vs) => {
-            if let Some(e) = &vs.original_offset_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration is NaN or infinite".to_string(),
-                    ));
-                }
-                vs.original_offset_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-        }
-        Expr::MatrixSelector(m) => {
-            if let Some(e) = &m.range_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d <= 0.0 || d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration must be greater than 0".to_string(),
-                    ));
-                }
-                m.range_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            resolve_durations(&mut m.vector_selector, step, query_range_ms)?;
-        }
-        Expr::Subquery(s) => {
-            if let Some(e) = &s.original_offset_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                s.original_offset_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            if let Some(e) = &s.step_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d <= 0.0 || d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration must be greater than 0".to_string(),
-                    ));
-                }
-                s.step_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            if let Some(e) = &s.range_expr {
-                let d = duration_expr_value(e, step, query_range_ms)?;
-                if d <= 0.0 || d.is_nan() || d.is_infinite() {
-                    return Err(EngineError::InvalidQuery(
-                        "duration must be greater than 0".to_string(),
-                    ));
-                }
-                s.range_ns = (d * 1000.0) as i64 * 1_000_000;
-            }
-            resolve_durations(&mut s.expr, step, query_range_ms)?;
-        }
-        Expr::Paren(p) => resolve_durations(&mut p.expr, step, query_range_ms)?,
-        Expr::Unary(u) => resolve_durations(&mut u.expr, step, query_range_ms)?,
-        Expr::Binary(b) => {
-            resolve_durations(&mut b.lhs, step, query_range_ms)?;
-            resolve_durations(&mut b.rhs, step, query_range_ms)?;
-        }
-        Expr::Aggregate(a) => {
-            if let Some(e) = &mut a.expr {
-                resolve_durations(e, step, query_range_ms)?;
-            }
-            if let Some(p) = &mut a.param {
-                resolve_durations(p, step, query_range_ms)?;
-            }
-        }
-        Expr::Call(c) => {
-            for arg in &mut c.args.0 {
-                resolve_durations(arg, step, query_range_ms)?;
-            }
-        }
-        Expr::StepInvariant(s) => resolve_durations(&mut s.expr, step, query_range_ms)?,
-        _ => {}
-    }
-    Ok(())
-}
-
-fn duration_expr_value(
-    expr: &Expr,
-    step: Duration,
-    query_range_ms: i64,
-) -> Result<f64, EngineError> {
-    match expr {
-        Expr::NumberLiteral(n) => Ok(n.val),
-        Expr::Duration(d) => {
-            let lhs = d
-                .lhs
-                .as_deref()
-                .map(|e| duration_expr_value(e, step, query_range_ms))
-                .transpose()?
-                .unwrap_or(0.0);
-            let rhs = d
-                .rhs
-                .as_deref()
-                .map(|e| duration_expr_value(e, step, query_range_ms))
-                .transpose()?
-                .unwrap_or(0.0);
-            match d.op {
-                ItemType::Step => Ok(step.as_secs_f64()),
-                ItemType::Range => Ok(query_range_ms as f64 / 1000.0),
-                ItemType::MinOf => Ok(if lhs > rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::MaxOf => Ok(if lhs < rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::Add => Ok(if d.lhs.is_none() { rhs } else { lhs + rhs }),
-                ItemType::Sub => Ok(if d.lhs.is_none() { -rhs } else { lhs - rhs }),
-                ItemType::Mul => Ok(lhs * rhs),
-                ItemType::Div => {
-                    if rhs == 0.0 {
-                        Err(EngineError::InvalidQuery("division by zero".to_string()))
-                    } else {
-                        Ok(lhs / rhs)
-                    }
-                }
-                ItemType::Mod => {
-                    if rhs == 0.0 {
-                        Err(EngineError::InvalidQuery("modulo by zero".to_string()))
-                    } else {
-                        Ok(lhs % rhs)
-                    }
-                }
-                ItemType::Pow => Ok(mimir_common::math_util::pow(lhs, rhs)),
-                _ => Err(EngineError::InvalidQuery(format!(
-                    "unexpected duration expression operator {d:?}"
-                ))),
-            }
-        }
-        _ => Err(EngineError::InvalidQuery(
-            "unexpected duration expression type".to_string(),
-        )),
     }
 }
 
@@ -6553,14 +6260,19 @@ pub fn vector_elem_binop_public(
     return_bool: bool,
     warnings: &mut Annotations,
 ) -> Result<Option<Sample>, EngineError> {
-    vector_elem_binop(
+    let result = vector_elem_binop(
         op,
         lhs,
         rhs,
         return_bool,
         warnings,
         PositionRange::default(),
-    )
+    )?;
+    Ok(match result {
+        ElemBinop::Keep(sample) => Some(sample),
+        ElemBinop::Failed(sample) => sample,
+        ElemBinop::Drop => None,
+    })
 }
 
 pub fn subquery_time_range(

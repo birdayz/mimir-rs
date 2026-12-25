@@ -29,7 +29,7 @@ fn test_bucket_quantile_forced_monotonicity() {
             ("above one", 2.0, f64::INFINITY),
         ] {
             let (got, forced, fixed, min_bucket, max_bucket, max_diff) =
-                bucket_quantile(q, &buckets);
+                bucket_quantile(q, &mut buckets.clone());
             if want.is_nan() {
                 assert!(got.is_nan(), "{name}/{case_name}: got {got}");
             } else {
@@ -185,7 +185,7 @@ fn test_bucket_quantile_forced_monotonicity() {
 
     for tc in cases {
         for &(q, want) in &tc.expected_values {
-            let (got, forced, fixed, _, _, _) = bucket_quantile(q, &tc.input);
+            let (got, forced, fixed, _, _, _) = bucket_quantile(q, &mut tc.input.clone());
             assert_eq!(tc.expected_forced, forced, "{}: q={q}", tc.name);
             assert_eq!(tc.expected_fixed, fixed, "{}: q={q}", tc.name);
             close(want, got, 1e-12);

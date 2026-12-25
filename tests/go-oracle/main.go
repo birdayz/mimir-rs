@@ -160,6 +160,8 @@ func main() {
 		out, err = cmdPromQuery(input)
 	case "prom-query-exact":
 		out, err = cmdPromQueryExact(input)
+	case "frontend-query-exact":
+		out, err = cmdFrontendQueryExact(input)
 	case "prom-parser-check":
 		out, err = cmdPromParserCheck(input)
 	case "index-write":

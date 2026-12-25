@@ -5,9 +5,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use crate::ast::{go_quote, go_quote_rune};
 use crate::posrange::{Pos, PositionRange};
 
 pub(crate) const EOF_RUNE: char = '\u{0}';
+
+/// The rune that Go's `%q` prints: its `eof` is -1, which is no valid rune.
+fn quoted(r: char) -> String {
+    go_quote_rune(if r == EOF_RUNE {
+        char::REPLACEMENT_CHARACTER
+    } else {
+        r
+    })
+}
 
 /// A token or text string returned from the scanner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +64,7 @@ impl std::fmt::Display for Item {
             return f.write_str(&self.val);
         }
         if self.typ == ItemType::Identifier || self.typ == ItemType::MetricIdentifier {
-            return write!(f, "{:?}", self.val);
+            return f.write_str(&go_quote(&self.val));
         }
         if self.typ.is_keyword() {
             return write!(f, "<{}>", self.val);
@@ -65,12 +75,11 @@ impl std::fmt::Display for Item {
         if self.typ.is_aggregator() {
             return write!(f, "<aggr:{}>", self.val);
         }
-        if self.val.chars().count() > 10 {
+        if self.val.len() > 10 {
             let truncated: String = self.val.chars().take(10).collect();
-            write!(f, "{:?}...", truncated)?;
-            return Ok(());
+            return write!(f, "{}...", go_quote(&truncated));
         }
-        write!(f, "{:?}", self.val)
+        f.write_str(&go_quote(&self.val))
     }
 }
 
@@ -743,7 +752,10 @@ impl Lexer {
                 }
                 '~' => {
                     let t = self.peek();
-                    self.errorf(format_args!("unexpected character after '=': {:?}", t))
+                    self.errorf(format_args!(
+                        "unexpected character after '=': {}",
+                        quoted(t)
+                    ))
                 }
                 _ => {
                     self.emit(ItemType::Eql);
@@ -753,7 +765,10 @@ impl Lexer {
             '!' => {
                 let t = self.next();
                 if t != '=' {
-                    return self.errorf(format_args!("unexpected character after '!': {:?}", t));
+                    return self.errorf(format_args!(
+                        "unexpected character after '!': {}",
+                        quoted(t)
+                    ));
                 }
                 self.emit(ItemType::Neq);
                 LexState::Statements
@@ -815,14 +830,16 @@ impl Lexer {
                             LexState::Statements
                         } else {
                             self.errorf(format_args!(
-                                "unexpected character: {:?}, expected {:?}",
-                                r, ':'
+                                "unexpected character: {}, expected {:?}",
+                                quoted(r),
+                                ':'
                             ))
                         }
                     }
                     _ => self.errorf(format_args!(
-                        "unexpected character: {:?}, expected {:?}",
-                        r, ':'
+                        "unexpected character: {}, expected {:?}",
+                        quoted(r),
+                        ':'
                     )),
                 }
             }
@@ -869,7 +886,7 @@ impl Lexer {
                 self.emit(ItemType::At);
                 LexState::Statements
             }
-            r => self.errorf(format_args!("unexpected character: {:?}", r)),
+            r => self.errorf(format_args!("unexpected character: {}", quoted(r))),
         }
     }
 
@@ -958,8 +975,8 @@ impl Lexer {
                 }
             }
             r => self.errorf(format_args!(
-                "histogram description incomplete unexpected: {:?}",
-                r
+                "histogram description incomplete unexpected: {}",
+                quoted(r)
             )),
         }
     }
@@ -990,7 +1007,10 @@ impl Lexer {
                         self.emit(*desc);
                         return LexState::Histogram;
                     }
-                    self.errorf(format_args!("bad histogram descriptor found: {:?}", word));
+                    self.errorf(format_args!(
+                        "bad histogram descriptor found: {}",
+                        go_quote(&word)
+                    ));
                     return LexState::Statements;
                 }
             }
@@ -1027,8 +1047,8 @@ impl Lexer {
                 LexState::Buckets
             }
             r => self.errorf(format_args!(
-                "invalid character in buckets description: {:?}",
-                r
+                "invalid character in buckets description: {}",
+                quoted(r)
             )),
         }
     }
@@ -1078,8 +1098,8 @@ impl Lexer {
                     LexState::InsideBraces
                 }
                 nr => self.errorf(format_args!(
-                    "unexpected character after '!' inside braces: {:?}",
-                    nr
+                    "unexpected character after '!' inside braces: {}",
+                    quoted(nr)
                 )),
             },
             '{' => self.errorf(format_args!("unexpected left brace {:?}", '{')),
@@ -1091,7 +1111,10 @@ impl Lexer {
                 }
                 LexState::Statements
             }
-            r => self.errorf(format_args!("unexpected character inside braces: {:?}", r)),
+            r => self.errorf(format_args!(
+                "unexpected character inside braces: {}",
+                quoted(r)
+            )),
         }
     }
 
@@ -1145,8 +1168,8 @@ impl Lexer {
                 LexState::ValueSequence
             }
             r => self.errorf(format_args!(
-                "unexpected character in series sequence: {:?}",
-                r
+                "unexpected character in series sequence: {}",
+                quoted(r)
             )),
         }
     }
@@ -1297,8 +1320,8 @@ impl Lexer {
     fn lex_number(&mut self) -> LexState {
         if !self.scan_number() {
             return self.errorf(format_args!(
-                "bad number syntax: {:?}",
-                self.slice_from_start()
+                "bad number syntax: {}",
+                go_quote(&self.slice_from_start())
             ));
         }
         self.emit(ItemType::Number);
@@ -1333,8 +1356,8 @@ impl Lexer {
             return LexState::Statements;
         }
         self.errorf(format_args!(
-            "bad number or duration syntax: {:?}",
-            self.slice_from_start()
+            "bad number or duration syntax: {}",
+            go_quote(&self.slice_from_start())
         ))
     }
 
@@ -1573,8 +1596,8 @@ impl Lexer {
                     LexState::DurationExpr
                 } else {
                     self.errorf(format_args!(
-                        "unexpected character in duration expression: {:?}",
-                        r
+                        "unexpected character in duration expression: {}",
+                        quoted(r)
                     ))
                 }
             }
@@ -1584,8 +1607,8 @@ impl Lexer {
                 LexState::NumberOrDuration
             }
             r => self.errorf(format_args!(
-                "unexpected character in duration expression: {:?}",
-                r
+                "unexpected character in duration expression: {}",
+                quoted(r)
             )),
         }
     }

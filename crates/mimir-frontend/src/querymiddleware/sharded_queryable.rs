@@ -483,20 +483,14 @@ pub fn new_series_set_from_embedded_queries_results(
             });
         }
     }
-    series.sort_by_key(|a| label_key(&a.labels));
+    mimir_common::gosort::sort_by(&mut series, |a, b| {
+        mimir_proto::compat::compare_label_adapters(&a.labels, &b.labels) < 0
+    });
     SeriesSet {
         series,
         index: 0,
         err: None,
     }
-}
-
-fn label_key(labels: &[LabelAdapter]) -> String {
-    labels
-        .iter()
-        .map(|label| format!("{}={}", label.name, label.value))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 #[allow(dead_code)]

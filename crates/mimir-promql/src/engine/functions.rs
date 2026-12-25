@@ -3,7 +3,6 @@
 //! Complete PromQL function implementations. Range-vector functions consume
 //! the evaluator's matrix window; instant-vector functions operate per step.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use mimir_common::go_time::{go_float_to_i64, GoUtc};
@@ -155,7 +154,7 @@ fn drop_metric_name_if_needed(metric: &Labels, delayed: bool) -> Labels {
     if delayed {
         metric.clone()
     } else {
-        metric.drop_reserved(|name| name == METRIC_NAME || name == "__type__" || name == "__unit__")
+        super::engine::drop_metadata_labels(metric)
     }
 }
 
@@ -921,11 +920,12 @@ fn func_start_timestamp(
         .map(|s| s.floats.clone())
         .unwrap_or_default();
     for (i, el) in v[0].iter().enumerate() {
+        let metric = drop_metric_name_if_needed(&el.metric, enh.enable_delayed_name_removal);
         if i >= sts.len() {
             continue;
         }
         out.push(Sample {
-            metric: drop_metric_name_if_needed(&el.metric, enh.enable_delayed_name_removal),
+            metric,
             f: sts[i] as f64 / 1000.0,
             drop_name: true,
             ..Sample::float(Labels::empty(), 0, 0.0)
@@ -941,21 +941,7 @@ fn func_sort(
     _enh: &mut EvalNodeHelper,
 ) -> (Vector, Annotations) {
     let mut out: Vec<Sample> = v[0].iter().filter(|s| s.h.is_none()).cloned().collect();
-    out.sort_by(|a, b| {
-        let (a_nan, b_nan) = (a.f.is_nan(), b.f.is_nan());
-        if a_nan {
-            if b_nan {
-                return Ordering::Equal;
-            }
-            return Ordering::Greater;
-        }
-        if b_nan {
-            return Ordering::Less;
-        }
-        a.f.partial_cmp(&b.f)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| label_cmp(&a.metric, &b.metric))
-    });
+    mimir_common::gosort::sort_by(&mut out, |a, b| b.f.is_nan() || b.f > a.f);
     (out, Annotations::new())
 }
 
@@ -966,26 +952,8 @@ fn func_sort_desc(
     _enh: &mut EvalNodeHelper,
 ) -> (Vector, Annotations) {
     let mut out: Vec<Sample> = v[0].iter().filter(|s| s.h.is_none()).cloned().collect();
-    out.sort_by(|a, b| {
-        let (a_nan, b_nan) = (a.f.is_nan(), b.f.is_nan());
-        if a_nan {
-            if b_nan {
-                return Ordering::Equal;
-            }
-            return Ordering::Greater;
-        }
-        if b_nan {
-            return Ordering::Less;
-        }
-        b.f.partial_cmp(&a.f)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| label_cmp(&a.metric, &b.metric))
-    });
+    mimir_common::gosort::sort_by(&mut out, |a, b| b.f.is_nan() || b.f < a.f);
     (out, Annotations::new())
-}
-
-fn label_cmp(a: &Labels, b: &Labels) -> Ordering {
-    a.cmp(b)
 }
 
 fn func_sort_by_label(
@@ -996,18 +964,15 @@ fn func_sort_by_label(
 ) -> (Vector, Annotations) {
     let labels = string_slice_from_args(&args.0[1..]);
     let mut out = v[0].clone();
-    out.sort_by(|a, b| {
+    mimir_common::gosort::sort_by(&mut out, |a, b| {
         for label in &labels {
             let lv1 = a.metric.get(label);
             let lv2 = b.metric.get(label);
             if lv1 != lv2 {
-                let ord = natsort_cmp(lv1, lv2);
-                if ord != CmpOrdering::Equal {
-                    return ord;
-                }
+                return natsort_compare(lv1, lv2);
             }
         }
-        label_cmp(&a.metric, &b.metric)
+        a.metric.cmp(&b.metric).is_lt()
     });
     (out, Annotations::new())
 }
@@ -1020,62 +985,57 @@ fn func_sort_by_label_desc(
 ) -> (Vector, Annotations) {
     let labels = string_slice_from_args(&args.0[1..]);
     let mut out = v[0].clone();
-    out.sort_by(|a, b| {
+    mimir_common::gosort::sort_by(&mut out, |a, b| {
         for label in &labels {
             let lv1 = a.metric.get(label);
             let lv2 = b.metric.get(label);
             if lv1 != lv2 {
-                let ord = natsort_cmp(lv1, lv2);
-                if ord != CmpOrdering::Equal {
-                    return ord.reverse();
-                }
+                return !natsort_compare(lv1, lv2);
             }
         }
-        label_cmp(&a.metric, &b.metric).reverse()
+        a.metric.cmp(&b.metric).is_gt()
     });
     (out, Annotations::new())
 }
 
-use std::cmp::Ordering as CmpOrdering;
-
-fn natsort_cmp(a: &str, b: &str) -> CmpOrdering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return CmpOrdering::Equal,
-            (None, Some(_)) => return CmpOrdering::Less,
-            (Some(_), None) => return CmpOrdering::Greater,
-            (Some(ac), Some(bc)) => {
-                if ac.is_ascii_digit() && bc.is_ascii_digit() {
-                    let mut an = String::new();
-                    let mut bn = String::new();
-                    while ai.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        an.push(ai.next().unwrap_or('0'));
-                    }
-                    while bi.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        bn.push(bi.next().unwrap_or('0'));
-                    }
-                    let ord = match (an.parse::<i64>(), bn.parse::<i64>()) {
-                        (Ok(av), Ok(bv)) => av.cmp(&bv),
-                        _ => an.cmp(&bn),
-                    };
-                    match ord {
-                        CmpOrdering::Equal => continue,
-                        other => return other,
-                    }
-                } else {
-                    match ac.cmp(&bc) {
-                        CmpOrdering::Equal => {
-                            ai.next();
-                            bi.next();
-                        }
-                        other => return other,
-                    }
-                }
-            }
+fn natsort_chunks(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for i in 1..=bytes.len() {
+        if i == bytes.len() || bytes[i].is_ascii_digit() != bytes[start].is_ascii_digit() {
+            chunks.push(&s[start..i]);
+            start = i;
         }
     }
+    chunks
+}
+
+/// Port of `Compare` in github.com/facette/natsort/natsort.go. It is not a strict weak order
+/// (`Compare("", x)` and `Compare(x, "")` are both false), so callers must sort with `gosort`.
+fn natsort_compare(a: &str, b: &str) -> bool {
+    let chunks_a = natsort_chunks(a);
+    let chunks_b = natsort_chunks(b);
+    for (i, chunk_a) in chunks_a.iter().enumerate() {
+        let Some(chunk_b) = chunks_b.get(i) else {
+            return false;
+        };
+        let equal = match (chunk_a.parse::<i64>(), chunk_b.parse::<i64>()) {
+            (Ok(a_int), Ok(b_int)) if a_int != b_int => return a_int < b_int,
+            (Ok(_), Ok(_)) => true,
+            _ => chunk_a == chunk_b,
+        };
+        if !equal {
+            return chunk_a < chunk_b;
+        }
+        if i == chunks_a.len() - 1 {
+            return true;
+        }
+        if i == chunks_b.len() - 1 {
+            return false;
+        }
+    }
+    false
 }
 
 fn string_slice_from_args(args: &[crate::ast::Expr]) -> Vec<String> {
@@ -2139,7 +2099,12 @@ fn instant_value(
             }
         }
         (Some(_), Some(_)) => {
-            let mut result_h = ss[1].sample.h.clone().unwrap_or_default();
+            let mut result_h = ss[1]
+                .sample
+                .h
+                .as_ref()
+                .map(FloatHistogram::copy)
+                .unwrap_or_default();
             if is_rate
                 && (result_h.counter_reset_hint == CounterResetHint::GaugeType
                     || ss[0]
@@ -2468,12 +2433,7 @@ fn quantile_float(q: f64, values: &mut [f64]) -> f64 {
     if q > 1.0 {
         return f64::INFINITY;
     }
-    values.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
-    });
+    mimir_common::gosort::sort_by(values, |a, b| a.is_nan() || a < b);
     let n = values.len() as f64;
     let rank = q * (n - 1.0);
     let lower_index = rank.floor().max(0.0);
@@ -2978,12 +2938,9 @@ fn reset_histograms(
         }
     }
     for sample in &mut native {
-        let mut b = LabelsBuilder::new(sample.metric.clone());
-        b.del(&["le"]);
-        let key_metric = b.labels();
         if let Some(pos) = by_sig
             .iter()
-            .position(|m| m.metric == key_metric && !m.buckets.is_empty())
+            .position(|m| m.metric == sample.metric && !m.buckets.is_empty())
         {
             let metric_name = if enable_delayed_name_removal {
                 get_metric_name(&sample.metric)
@@ -3045,7 +3002,7 @@ fn format_open_metrics_float(v: f64) -> String {
     if v == 0.0 {
         return "0.0".to_string();
     }
-    let formatted = format!("{v}");
+    let formatted = mimir_common::go_float::shortest(v);
     if formatted.contains(['.', 'e']) {
         formatted
     } else {
@@ -3149,10 +3106,10 @@ fn func_histogram_quantile(
             });
         }
     }
-    for mb in classic {
+    for mut mb in classic {
         if !mb.buckets.is_empty() {
             let (quantile, forced, _fixed, min_bucket, max_bucket, max_diff) =
-                bucket_quantile(q, &mb.buckets.clone());
+                bucket_quantile(q, &mut mb.buckets);
             if forced {
                 let metric_name = if enh.enable_delayed_name_removal {
                     get_metric_name(&mb.metric)
@@ -3204,7 +3161,7 @@ fn func_histogram_quantiles(
             .or_insert_with(|| format_open_metrics_float(q));
         qs.push(q);
     }
-    let (classic, native, a) =
+    let (mut classic, native, a) =
         reset_histograms(in_vec, &args.0[0], enh.enable_delayed_name_removal);
     annos.merge(&a);
     let mut out = std::mem::take(&mut enh.out);
@@ -3229,10 +3186,10 @@ fn func_histogram_quantiles(
                 });
             }
         }
-        for mb in &classic {
+        for mb in &mut classic {
             if !mb.buckets.is_empty() {
                 let (hq, forced, _fixed, min_bucket, max_bucket, max_diff) =
-                    bucket_quantile(q, &mb.buckets.clone());
+                    bucket_quantile(q, &mut mb.buckets);
                 if forced {
                     let metric_name = if enh.enable_delayed_name_removal {
                         get_metric_name(&mb.metric)
@@ -3320,7 +3277,7 @@ fn utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
 
 pub(crate) fn format_rfc3339(ms: i64) -> String {
     let (year, month, day, hour, minute, second, _) = utc_parts(ms);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

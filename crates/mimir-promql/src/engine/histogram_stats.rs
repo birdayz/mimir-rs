@@ -7,8 +7,9 @@
 use std::cell::{Cell, RefCell};
 
 use mimir_tsdb::chunkenc::{is_stale_nan, CounterResetHint, FloatHistogram, Histogram, ValueType};
+use mimir_tsdb::labels::Labels;
 
-use super::storage::{ChunkIterator, SampleValueKind};
+use super::storage::{ChunkIterator, Sample, SampleValueKind, Series};
 
 /// Iterator adapter that returns histogram objects with only their sum and
 /// count values populated. The iterator handles counter reset detection
@@ -220,6 +221,104 @@ impl ChunkIterator for HistogramStatsIterator<'_> {
 
     fn err_source(&self) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
         HistogramStatsIterator::err_source(self)
+    }
+}
+
+/// Samples of one series with only count and sum, plus the reset hints as stored. Go's
+/// `HistogramStatsIterator` detects a reset only if the same iterator has read the previous
+/// histogram, so the detected hint of a sample is used only if no seek skipped its predecessor.
+pub struct HistogramStatsSeries {
+    labels: Labels,
+    samples: Vec<Sample>,
+    stored_hints: Vec<CounterResetHint>,
+}
+
+impl HistogramStatsSeries {
+    pub(super) fn read(series: &dyn Series) -> Result<Self, super::engine::ReadSamplesError> {
+        let mut stored_hints = Vec::new();
+        let samples = super::engine::read_all_samples_with(
+            &mut HistogramStatsIterator::new(series.iterator()),
+            |it, kind| {
+                stored_hints.push(match kind {
+                    SampleValueKind::Float => CounterResetHint::UnknownCounterReset,
+                    _ => it.current.borrow().counter_reset_hint,
+                });
+            },
+        )?;
+        Ok(Self {
+            labels: series.labels().clone(),
+            samples,
+            stored_hints,
+        })
+    }
+}
+
+impl Series for HistogramStatsSeries {
+    fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    fn iterator(&self) -> Box<dyn ChunkIterator + '_> {
+        Box::new(HistogramStatsSampleIterator {
+            series: self,
+            pos: None,
+            last_read: Cell::new(None),
+        })
+    }
+}
+
+struct HistogramStatsSampleIterator<'a> {
+    series: &'a HistogramStatsSeries,
+    pos: Option<usize>,
+    last_read: Cell<Option<(usize, CounterResetHint)>>,
+}
+
+impl HistogramStatsSampleIterator<'_> {
+    fn current(&self) -> Option<&Sample> {
+        self.series.samples.get(self.pos?)
+    }
+
+    fn kind(&self) -> SampleValueKind {
+        self.current().map_or(SampleValueKind::None, Sample::kind)
+    }
+}
+
+impl ChunkIterator for HistogramStatsSampleIterator<'_> {
+    fn next(&mut self) -> SampleValueKind {
+        self.pos = Some(self.pos.map_or(0, |p| p + 1));
+        self.kind()
+    }
+
+    fn seek(&mut self, t: i64) -> SampleValueKind {
+        if self.pos.is_none() || self.current().is_some_and(|s| s.t < t) {
+            self.last_read.set(None);
+            let from = self.pos.unwrap_or(0);
+            self.pos = Some(from + self.series.samples[from..].partition_point(|s| s.t < t));
+        }
+        self.kind()
+    }
+
+    fn at(&self) -> Sample {
+        self.current().cloned().unwrap_or_default()
+    }
+
+    fn at_t(&self) -> i64 {
+        self.current().map_or(0, |s| s.t)
+    }
+
+    fn at_float_histogram(&self) -> Option<FloatHistogram> {
+        let pos = self.pos?;
+        let mut fh = self.series.samples.get(pos)?.fh.clone()?;
+        if is_stale_nan(fh.sum) {
+            return Some(fh);
+        }
+        fh.counter_reset_hint = match (self.last_read.get(), self.series.stored_hints[pos]) {
+            (Some((p, hint)), _) if p == pos => hint,
+            (None, CounterResetHint::UnknownCounterReset) => CounterResetHint::UnknownCounterReset,
+            _ => fh.counter_reset_hint,
+        };
+        self.last_read.set(Some((pos, fh.counter_reset_hint)));
+        Some(fh)
     }
 }
 
