@@ -159,3 +159,41 @@ fn native_histogram_quantile_uses_go_math() {
     assert_eq!(vector.len(), 1);
     assert_eq!(vector[0].f, 0.8408964152537146);
 }
+
+#[test]
+fn histogram_after_a_gap_keeps_its_unknown_reset_hint() {
+    use mimir_tsdb::chunkenc::{CounterResetHint, FloatHistogram};
+    let warnings = |first_ms: i64| {
+        let histogram = |t, count, counter_reset_hint| {
+            let h = FloatHistogram {
+                counter_reset_hint,
+                count,
+                zero_count: count,
+                ..FloatHistogram::default()
+            };
+            (t, h)
+        };
+        let q = queryable(vec![Box::new(
+            mimir_promql::engine::StorageSeries::from_points(
+                Labels::from_pairs([("__name__", "h")]),
+                &[],
+                &[
+                    histogram(first_ms, 1.0, CounterResetHint::UnknownCounterReset),
+                    histogram(165_000, 2.0, CounterResetHint::UnknownCounterReset),
+                    histogram(180_000, 1.0, CounterResetHint::CounterReset),
+                ],
+            ),
+        )]);
+        let expr = "histogram_count(sum_over_time(h[30s]))";
+        let result = Engine::new(EngineOpts::default())
+            .new_range_query(q, None, expr, 120_000, 180_000, 60_000)
+            .unwrap()
+            .exec();
+        assert!(result.error().is_none(), "{:?}", result.error());
+        result.warnings.count_warnings_and_info().0
+    };
+    // The first window ends at its sample, so the second one starts with a seek.
+    assert_eq!(0, warnings(120_000));
+    // The first window has to read the sample at 165s to find its end.
+    assert_eq!(1, warnings(110_000));
+}

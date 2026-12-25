@@ -5687,6 +5687,11 @@ fn matrix_iter_slice(
                 }
             }
         }
+        // Like BufferedSeriesIterator.Seek in Go, stop at a sample at the end of the window. Reading
+        // on would skip the seek over a gap before the next window.
+        if it.at_t() >= maxt {
+            break;
+        }
         kind = it.next();
     }
     if let Some(err) = it.err() {

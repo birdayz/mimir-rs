@@ -3974,6 +3974,58 @@ fn classic_regression_queries_match_go() {
     assert_no_failures(&tally);
 }
 
+/// Whether a histogram after a gap gets a detected reset hint depends on whether the window before
+/// the gap ends exactly at a sample.
+#[test]
+fn reset_hints_after_a_gap_match_go() {
+    oracle_bin_ready();
+    let new = |name: &str, float: bool, samples: &[(i64, u64, u32)]| {
+        let mut s = GenSeries::new(&[("__name__", name)]);
+        s.hists = samples
+            .iter()
+            .map(|&(t, zero_count, hint)| GenHist {
+                t,
+                zero_threshold: 0.001,
+                zero_count,
+                sum: zero_count as f64,
+                hint,
+                float,
+                ..Default::default()
+            })
+            .collect();
+        s
+    };
+    let mut series = Vec::new();
+    for (kind, float) in [("int", false), ("float", true)] {
+        for first in [110_000, 120_000, 125_000, 150_000] {
+            let samples = [
+                (first, 1, 0),
+                (165_000, 2, 0),
+                (180_000, 1, 1),
+                (240_000, 3, 0),
+            ];
+            series.push(new(&format!("{kind}_{first}"), float, &samples));
+        }
+    }
+    let exprs: Vec<_> = series
+        .iter()
+        .flat_map(|s| {
+            let name = &s.labels[0].1;
+            ["sum_over_time", "avg_over_time", "rate", "last_over_time"]
+                .into_iter()
+                .flat_map(move |f| {
+                    ["30s", "1m", "90s"]
+                        .map(|range| format!("histogram_count({f}({name}[{range}]))"))
+                })
+        })
+        .collect();
+    let queries = regression_cases(&exprs.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut tally = Tally::default();
+    run_differential("reset-hints", &series, &queries, &mut tally);
+    assert_eq!(queries.len(), tally.cases);
+    assert_no_failures(&tally);
+}
+
 /// A small Go map iterates in insertion order from a random start. All these orders of the groups
 /// give one result here, and the order of their labels gives another one.
 #[test]
