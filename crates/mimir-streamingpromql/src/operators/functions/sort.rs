@@ -121,16 +121,8 @@ impl crate::types::operator::SeriesOperator for Sort {
         }
         let descending = self.descending;
         let mut indices: Vec<usize> = (0..all_series.len()).collect();
-        indices.sort_by(|&i, &j| {
-            let a = &self.all_data[i];
-            let b = &self.all_data[j];
-            if Self::less(descending, a, b) {
-                std::cmp::Ordering::Less
-            } else if Self::less(descending, b, a) {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
+        mimir_common::gosort::sort_by(&mut indices, |&i, &j| {
+            Self::less(descending, &self.all_data[i], &self.all_data[j])
         });
         self.all_data = indices
             .iter()
