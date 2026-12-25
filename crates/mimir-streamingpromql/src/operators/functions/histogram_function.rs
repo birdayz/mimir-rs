@@ -481,35 +481,25 @@ impl HistogramQuantilesFunction {
             expression_position,
         }
     }
+}
 
-    #[allow(dead_code)]
-    fn quantile_for_step(&self, label_idx: usize, point_idx: usize) -> Result<(f64, bool), Error> {
-        let label = self
-            .output_labels
-            .get(label_idx)
-            .cloned()
-            .unwrap_or_default();
-        let mut matched: Option<usize> = None;
-        for (arg_idx, strings) in self.quantile_strings.iter().enumerate() {
-            if strings.get(point_idx).map(|s| s.as_str()) == Some(label.as_str()) {
-                if matched.is_some() {
-                    return Err("vector cannot contain metrics with the same labelset".into());
-                }
-                matched = Some(arg_idx);
-            }
-        }
-        let Some(arg_idx) = matched else {
-            return Ok((0.0, false));
-        };
-        Ok((
-            self.quantile_values
-                .get(arg_idx)
-                .and_then(|values| values.get(point_idx))
-                .map(|p| p.f)
-                .unwrap_or(f64::NAN),
-            true,
-        ))
+fn quantile_for_step(
+    strings: &[Vec<String>],
+    values: &[Vec<crate::types::data::FPoint>],
+    label: &str,
+    point_idx: usize,
+) -> Result<Option<f64>, Error> {
+    let mut matching = strings
+        .iter()
+        .zip(values)
+        .filter(|(strings, _)| strings[point_idx] == label);
+    let Some((_, values)) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() {
+        return Err("vector cannot contain metrics with the same labelset".into());
     }
+    Ok(Some(values[point_idx].f))
 }
 
 impl Operator for HistogramQuantilesFunction {
@@ -665,21 +655,24 @@ impl InstantVectorOperator for HistogramQuantilesFunction {
             self.grouper.accumulate_until_group_complete(bucket_group)?;
         }
         let label_idx = self.current_label_idx;
-        let mut ph_values = Vec::with_capacity(self.grouper.time_range.step_count);
-        for point_idx in 0..self.grouper.time_range.step_count {
-            ph_values.push(self.quantile_for_step(label_idx, point_idx)?);
-        }
+        let label = &self.output_labels[label_idx];
         let expression_position = self.grouper.inner.expression_position();
         let metric_name = self
             .grouper
             .metric_name_for_series(self.grouper.groups[bucket_group].last_input_series_idx);
         let mut compute_annotations = Annotations::new();
         let mut compute = |point_idx: usize, input: super::histogram_group::OutputInput<'_>| {
+            let Some(ph) = quantile_for_step(
+                &self.quantile_strings,
+                &self.quantile_values,
+                label,
+                point_idx,
+            )?
+            else {
+                return Ok((0.0, false));
+            };
             match input {
                 super::histogram_group::OutputInput::Classic(buckets) => {
-                    let Some((ph, true)) = ph_values.get(point_idx).copied() else {
-                        return Ok((0.0, false));
-                    };
                     let mut converted: Vec<super::quantile::Bucket> = buckets
                         .iter()
                         .map(|b| super::quantile::Bucket {
@@ -703,9 +696,6 @@ impl InstantVectorOperator for HistogramQuantilesFunction {
                     Ok((quantile, true))
                 }
                 super::histogram_group::OutputInput::Native(h) => {
-                    let Some((ph, true)) = ph_values.get(point_idx).copied() else {
-                        return Ok((0.0, false));
-                    };
                     let (value, annos) =
                         histogram_quantile(ph, h, &metric_name, expression_position);
                     compute_annotations.merge(&annos);
