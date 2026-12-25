@@ -3704,6 +3704,37 @@ fn test_convert_nhcb_to_classic_int_float_agreement() {
     assert_eq!(count, inf_bucket);
 }
 
+// Go's labels.AppendOpenMetricsFloat uses strconv.AppendFloat, which rounds a tie to even.
+#[test]
+fn convert_nhcb_to_classic_rounds_le_at_a_tie_like_go() {
+    let h = Histogram {
+        schema: CUSTOM_BUCKETS_SCHEMA,
+        custom_values: vec![2f64.powi(-25), 101390447851464.125],
+        positive_spans: vec![sp(0, 2)],
+        positive_buckets: vec![1, 0],
+        count: 2,
+        sum: 1.0,
+        ..Default::default()
+    };
+    let mut le = Vec::new();
+    convert_nhcb_to_classic(
+        Some(NhcbRef::Histogram(&h)),
+        &Labels::from_strings(&["__name__", "test_metric"]),
+        &mut LabelsBuilder::new(Labels::empty()),
+        CLASSIC_SUFFIX_BUCKET,
+        None,
+        |l, _| {
+            le.push(l.get("le").to_string());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        le,
+        ["2.9802322387695312e-08", "1.0139044785146412e+14", "+Inf"]
+    );
+}
+
 // Upstream: github.com/prometheus/prometheus/model/histogram/generic_test.go::TestGetBoundExponential
 #[test]
 fn test_get_bound_exponential() {
