@@ -693,8 +693,13 @@ struct ParserState {
     cur: Token,
     prev_end: Pos,
     histogram_hint_set: bool,
+    lex_error: Option<ParseErr>,
     lex_error_recorded: bool,
+    lex_error_index: usize,
+    duration_context: (&'static str, &'static str),
     depth: usize,
+    aggregate_depth: usize,
+    offset_reads_ahead: bool,
     deep_input: bool,
     deep_type: ValueType,
     deep_start: Pos,
@@ -716,30 +721,47 @@ impl ParserState {
     fn new_with_lexer(mut lex: Lexer, options: &Options) -> Self {
         let input_len_bytes = lex.input_len_bytes();
         let input = lex.input_string();
-        let (tokens, errors, _) = build_tokens(&mut lex);
-        let lex_error_recorded = !errors.is_empty();
+        let (tokens, mut errors, _) = build_tokens(&mut lex);
         let cur = tokens.first().cloned().unwrap_or(Token {
             item: Item::new(ItemType::Eof, input.len() as Pos, ""),
             start: input.len() as Pos,
             end: input.len() as Pos,
         });
-        Self {
+        let mut state = Self {
             lex,
             input,
             tokens,
             pos: 0,
             last_closing: 0,
-            parse_errors: errors,
+            parse_errors: Vec::new(),
             options: options.clone(),
             functions: options.functions(),
             cur,
             prev_end: 0,
             histogram_hint_set: false,
-            lex_error_recorded,
+            lex_error: errors.pop(),
+            lex_error_recorded: false,
+            lex_error_index: 0,
+            duration_context: RANGE_CONTEXT,
+            offset_reads_ahead: false,
             depth: 0,
+            aggregate_depth: 0,
             deep_input: input_len_bytes > 16 * 1024,
             deep_type: ValueType::None,
             deep_start: 0,
+        };
+        state.surface_lex_error();
+        state
+    }
+
+    /// Go's parser lexes on demand, so a lexer error counts only once the parser reads that token.
+    fn surface_lex_error(&mut self) {
+        if self.at(ItemType::Error) {
+            if let Some(err) = self.lex_error.take() {
+                self.lex_error_index = self.parse_errors.len();
+                self.parse_errors.push(err);
+                self.lex_error_recorded = true;
+            }
         }
     }
 
@@ -747,17 +769,19 @@ impl ParserState {
         let mut lex = Lexer::new(&self.input);
         lex.set_unquoted_utf8_names(self.options.enable_unquoted_utf8_names);
         lex.set_series_desc(true);
-        let (tokens, errors, _) = build_tokens(&mut lex);
+        let (tokens, mut errors, _) = build_tokens(&mut lex);
         self.lex = lex;
         self.tokens = tokens;
-        self.parse_errors = errors;
-        self.lex_error_recorded = !self.parse_errors.is_empty();
+        self.parse_errors = Vec::new();
+        self.lex_error = errors.pop();
+        self.lex_error_recorded = false;
         self.pos = 0;
         self.cur = self.tokens.first().cloned().unwrap_or(Token {
             item: Item::new(ItemType::Eof, 0, ""),
             start: 0,
             end: 0,
         });
+        self.surface_lex_error();
     }
 
     fn bump(&mut self) -> Token {
@@ -765,11 +789,13 @@ impl ParserState {
         if self.pos < self.tokens.len() {
             self.pos += 1;
             self.prev_end = t.end;
+            let input_end = self.lex.input_len_bytes() as Pos;
             self.cur = self.tokens.get(self.pos).cloned().unwrap_or(Token {
-                item: Item::new(ItemType::Eof, t.end, ""),
-                start: t.end,
-                end: t.end,
+                item: Item::new(ItemType::Eof, input_end, ""),
+                start: input_end,
+                end: input_end,
             });
+            self.surface_lex_error();
             match t.item.typ {
                 ItemType::RightBrace
                 | ItemType::RightParen
@@ -807,6 +833,47 @@ impl ParserState {
         });
     }
 
+    /// An error of a rule that yacc reduces without a lookahead token, that is before Go's lexer
+    /// has seen the current token.
+    fn add_reduce_errf(&mut self, range: PositionRange, args: std::fmt::Arguments<'_>) {
+        self.add_reduce_err(range, args.to_string());
+    }
+
+    fn add_reduce_err(&mut self, range: PositionRange, err: impl Into<String>) {
+        self.add_parse_err(range, err);
+        if self.lex_error_recorded && self.at(ItemType::Error) {
+            self.parse_errors[self.lex_error_index..].rotate_right(1);
+            self.lex_error_index += 1;
+        }
+    }
+
+    /// Without a modifier, yacc reads a token to see whether one follows.
+    fn add_aggregate_errf(
+        &mut self,
+        has_modifier: bool,
+        range: PositionRange,
+        args: std::fmt::Arguments<'_>,
+    ) {
+        if has_modifier {
+            self.add_reduce_errf(range, args);
+        } else {
+            self.add_parse_errf(range, args);
+        }
+    }
+
+    fn add_offset_err(&mut self, range: PositionRange, err: impl Into<String>) {
+        if self.offset_reads_ahead {
+            self.add_parse_err(range, err);
+        } else {
+            self.add_reduce_err(range, err);
+        }
+    }
+
+    fn unexpected_in_duration(&mut self) {
+        let (context, expected) = self.duration_context;
+        self.unexpected(context, expected);
+    }
+
     fn add_parse_errf(&mut self, range: PositionRange, args: std::fmt::Arguments<'_>) {
         self.add_parse_err(range, args.to_string());
     }
@@ -815,6 +882,12 @@ impl ParserState {
         if self.cur.item.typ == ItemType::Error {
             return;
         }
+        let (context, expected) = if context.is_empty() && self.aggregate_depth > 0 {
+            // yacc unwinds to the innermost `aggregate_op error` rule of generated_parser.y.
+            ("aggregation", "")
+        } else {
+            (context, expected)
+        };
         let mut msg = String::from("unexpected ");
         msg.push_str(&self.cur.item.desc());
         if !context.is_empty() {
@@ -853,26 +926,9 @@ impl ParserState {
         }
         let mut expr = self.parse_expr_bp(0);
         if self.lex_error_recorded {
-            // Go lexes on demand, so the parser gets to report its error at the token before
-            // the EOF/lex error. Reproduce that for the range-selector case.
-            let lex_error_is_unclosed_bracket = self
-                .parse_errors
-                .first()
-                .is_some_and(|err| err.err == "unclosed left bracket");
-            if lex_error_is_unclosed_bracket && !self.parse_errors.is_empty() {
-                let mut errors = self.parse_errors.clone();
-                errors.sort_by_key(|err| (err.position_range.start, err.position_range.end));
-                return (
-                    expr,
-                    Err(ParseFailure {
-                        errors: ParseErrors(errors),
-                        unexpected: false,
-                    }),
-                );
-            }
             return (None, self.failure_result());
         }
-        if !self.at(ItemType::Eof) && self.parse_errors.is_empty() {
+        if (!self.at(ItemType::Eof) || expr.is_none()) && self.parse_errors.is_empty() {
             self.unexpected("", "");
         }
         if self.deep_input {
@@ -1897,7 +1953,7 @@ impl ParserState {
             let right = match self.eat(ItemType::RightParen) {
                 Some(r) => r,
                 None => {
-                    self.unexpected("", "\")\"");
+                    self.unexpected("", "");
                     return Some(Expr::Paren(Box::new(ParenExpr {
                         expr: Box::new(inner),
                         pos_range: PositionRange::new(t.start, self.cur.end),
@@ -1950,20 +2006,14 @@ impl ParserState {
             }
             return Some(Expr::VectorSelector(Box::new(vs)));
         }
-        if is_function_name_token(t.item.typ)
-            || matches!(
-                t.item.typ,
-                ItemType::MetricIdentifier
-                    | ItemType::Offset
-                    | ItemType::Anchored
-                    | ItemType::Smoothed
-            )
-        {
+        if is_function_name_token(t.item.typ) {
             match self.try_parse_function_call() {
                 Some(Some(expr)) => return Some(expr),
                 Some(None) => return None,
                 None => {}
             }
+        }
+        if is_metric_identifier(t.item.typ) {
             self.bump();
             return Some(self.parse_vector_selector_with_name(t.item));
         }
@@ -1986,7 +2036,7 @@ impl ParserState {
             let mut dur = 0i64;
             match parse_duration(&t.item.val) {
                 Ok(v) => dur = v,
-                Err(e) => self.add_parse_err(t.range(), e),
+                Err(e) => self.add_reduce_err(t.range(), e),
             }
             NumberLiteral {
                 val: dur as f64 / 1e9,
@@ -1998,13 +2048,24 @@ impl ParserState {
 
     fn number(&mut self, val: &str, range: PositionRange) -> f64 {
         let cleaned: String = val.chars().filter(|c| *c != '_').collect();
-        if let Ok(n) = parse_go_int(&cleaned) {
-            return n as f64;
+        let underscores_ok = underscore_ok(val);
+        if underscores_ok {
+            if let Ok(n) = parse_go_int(&cleaned) {
+                return n as f64;
+            }
         }
-        match parse_go_float(&cleaned) {
+        let parsed = if underscores_ok {
+            parse_go_float(&cleaned)
+        } else {
+            Err(format!(
+                "strconv.ParseFloat: parsing {}: invalid syntax",
+                go_quote(val)
+            ))
+        };
+        match parsed {
             Ok(f) => f,
             Err(e) => {
-                self.add_parse_err(range, format!("error parsing number: {e}"));
+                self.add_reduce_errf(range, format_args!("error parsing number: {e}"));
                 0.0
             }
         }
@@ -2090,7 +2151,12 @@ impl ParserState {
             }
             return Some(Expr::Aggregate(Box::new(ret)));
         }
-        let args = match self.parse_function_call_body() {
+        self.aggregate_depth += 1;
+        let args = self.parse_function_call_body();
+        self.aggregate_depth -= 1;
+        // Without its closing parenthesis the rule is not reduced at all.
+        let mut has_modifier = had_prefix_modifier && args.is_some();
+        let args = match args {
             Some(a) => a,
             None => {
                 // Empty/invalid aggregate body: still report the aggregate's
@@ -2101,11 +2167,7 @@ impl ParserState {
                 Expressions(Vec::new())
             }
         };
-        if self.at(ItemType::By) || self.at(ItemType::Without) {
-            if had_prefix_modifier {
-                self.unexpected("", "");
-                return Some(Expr::Aggregate(Box::new(ret)));
-            }
+        if !had_prefix_modifier && (self.at(ItemType::By) || self.at(ItemType::Without)) {
             let without = self.at(ItemType::Without);
             self.bump();
             let grouping = match self.parse_grouping_labels() {
@@ -2114,11 +2176,13 @@ impl ParserState {
             };
             ret.grouping = grouping;
             ret.without = without;
+            has_modifier = true;
         }
         ret.pos_range = PositionRange::new(op.start, self.last_closing);
         ret.op = op.item.typ;
         if args.0.is_empty() {
-            self.add_parse_errf(
+            self.add_aggregate_errf(
+                has_modifier,
                 ret.pos_range,
                 format_args!("no arguments for aggregate expression provided"),
             );
@@ -2127,7 +2191,8 @@ impl ParserState {
         let mut desired_args = 1usize;
         if ret.op.is_aggregator_with_param() {
             if !self.options.enable_experimental_functions && ret.op.is_experimental_aggregator() {
-                self.add_parse_errf(
+                self.add_aggregate_errf(
+                    has_modifier,
                     ret.pos_range,
                     format_args!("function {:?} is not enabled", ret.op.to_string()),
                 );
@@ -2137,7 +2202,8 @@ impl ParserState {
             ret.param = Some(Box::new(args.0[0].clone()));
         }
         if args.0.len() != desired_args {
-            self.add_parse_errf(
+            self.add_aggregate_errf(
+                has_modifier,
                 ret.pos_range,
                 format_args!(
                     "wrong number of arguments for aggregate expression provided, expected {desired_args}, got {}",
@@ -2171,18 +2237,18 @@ impl ParserState {
                 self.bump();
                 let unquoted = self.unquote_string(&t.item.val, t.range());
                 if !is_valid_utf8_label_name(&unquoted) {
-                    self.add_parse_errf(
+                    self.add_reduce_errf(
                         t.range(),
-                        format_args!("invalid label name for grouping: {:?}", unquoted),
+                        format_args!("invalid label name for grouping: {}", go_quote(&unquoted)),
                     );
                 }
                 labels.push(unquoted);
             } else if self.is_maybe_label() {
                 self.bump();
                 if !is_valid_utf8_label_name(&t.item.val) {
-                    self.add_parse_errf(
+                    self.add_reduce_errf(
                         t.range(),
-                        format_args!("invalid label name for grouping: {:?}", t.item.val),
+                        format_args!("invalid label name for grouping: {}", go_quote(&t.item.val)),
                     );
                 }
                 labels.push(t.item.val);
@@ -2276,14 +2342,7 @@ impl ParserState {
             args.push(arg);
             if self.at(ItemType::Comma) {
                 let comma = self.bump();
-                if self.at(ItemType::RightParen) {
-                    self.add_parse_errf(
-                        comma.range(),
-                        format_args!("trailing commas not allowed in function call args"),
-                    );
-                    break;
-                }
-                if self.at(ItemType::Eof) || self.at(ItemType::Error) {
+                if !starts_expr(self.cur.item.typ) {
                     self.add_parse_errf(
                         comma.range(),
                         format_args!("trailing commas not allowed in function call args"),
@@ -2300,7 +2359,7 @@ impl ParserState {
                 // so a call body truncated by it fails to reduce.
                 return None;
             }
-            self.unexpected("", "\")\"");
+            self.unexpected("", "");
         } else {
             self.bump();
         }
@@ -2327,9 +2386,9 @@ impl ParserState {
         let func = match func {
             Some(f) => f,
             None => {
-                self.add_parse_errf(
+                self.add_reduce_errf(
                     t.range(),
-                    format_args!("unknown function with name {:?}", t.item.val),
+                    format_args!("unknown function with name {}", go_quote(&t.item.val)),
                 );
                 Function {
                     name: t.item.val.clone(),
@@ -2341,7 +2400,7 @@ impl ParserState {
             }
         };
         if func.experimental && !self.options.enable_experimental_functions {
-            self.add_parse_errf(
+            self.add_reduce_errf(
                 t.range(),
                 format_args!("function {:?} is not enabled", t.item.val),
             );
@@ -2397,8 +2456,11 @@ impl ParserState {
             self.bump();
             let include = if self.at(ItemType::LeftParen) {
                 self.parse_grouping_labels()?
-            } else {
+            } else if starts_expr(self.cur.item.typ) {
                 Vec::new()
+            } else {
+                self.unexpected("grouping opts", "\"(\"");
+                return None;
             };
             if let Some(vm) = &mut ret.vector_matching {
                 vm.card = if left {
@@ -2495,10 +2557,23 @@ impl ParserState {
         Expr::Binary(Box::new(ret))
     }
 
+    fn check_positive_duration(&mut self, expr: &Expr) {
+        if let Expr::NumberLiteral(nl) = expr {
+            if nl.val <= 0.0 {
+                self.add_parse_errf(
+                    nl.pos_range,
+                    format_args!("duration must be greater than 0"),
+                );
+            }
+        }
+    }
+
     fn parse_offset_duration_expr(&mut self) -> Option<Expr> {
+        self.duration_context = OFFSET_CONTEXT;
+        self.offset_reads_ahead = false;
         if self.at(ItemType::Step) || self.at(ItemType::Range) {
             let t = self.bump();
-            self.expect_paren_pair("");
+            self.expect_paren_pair()?;
             return Some(Expr::Duration(Box::new(DurationExpr {
                 op: t.item.typ,
                 lhs: None,
@@ -2511,18 +2586,18 @@ impl ParserState {
         if self.at(ItemType::MaxOf) || self.at(ItemType::MinOf) {
             let t = self.bump();
             if self.eat(ItemType::LeftParen).is_none() {
-                self.unexpected("offset", "\"(\"");
+                self.unexpected_in_duration();
                 return None;
             }
             let lhs = self.parse_duration_expr_bp(0)?;
             if !self.at(ItemType::Comma) {
-                self.unexpected("offset", "\",\"");
+                self.unexpected_in_duration();
                 return None;
             }
             self.bump();
             let rhs = self.parse_duration_expr_bp(0)?;
-            let right = self.eat(ItemType::RightParen);
-            let end_pos = right.map(|r| r.end).unwrap_or(self.cur.end);
+            let right = self.expect_duration_paren()?;
+            let end_pos = right.end;
             return Some(Expr::Duration(Box::new(DurationExpr {
                 op: t.item.typ,
                 lhs: Some(Box::new(lhs)),
@@ -2537,19 +2612,25 @@ impl ParserState {
         } else {
             None
         };
-        if self.at(ItemType::LeftParen) {
-            let left = self.bump();
-            let inner = self.parse_duration_expr_bp(0)?;
-            let right = self.eat(ItemType::RightParen);
-            let end = right.map(|r| r.end).unwrap_or(self.cur.end);
-            if let Some(sign) = sign {
-                return Some(self.apply_unary_op_to_duration_expr(&sign, inner, true));
+        if let Some(sign) = &sign {
+            if self.at(ItemType::Add) || self.at(ItemType::Sub) {
+                let expr = self.parse_duration_expr_bp(PREFIX_BP)?;
+                return Some(self.apply_unary_op_to_duration_expr(sign, expr, false));
             }
-            return Some(self.wrap_paren_duration_expr(inner, left.start, end));
+        }
+        if self.at(ItemType::LeftParen) {
+            let Some(sign) = sign else {
+                self.offset_reads_ahead = true;
+                return self.parse_duration_expr_bp(0);
+            };
+            self.bump();
+            let inner = self.parse_duration_expr_bp(0)?;
+            self.expect_duration_paren()?;
+            return Some(self.apply_unary_op_to_duration_expr(&sign, inner, true));
         }
         if self.at(ItemType::Step) || self.at(ItemType::Range) {
             let t = self.bump();
-            self.expect_paren_pair("");
+            self.expect_paren_pair()?;
             let inner = Expr::Duration(Box::new(DurationExpr {
                 op: t.item.typ,
                 lhs: None,
@@ -2580,19 +2661,19 @@ impl ParserState {
         if self.at(ItemType::MaxOf) || self.at(ItemType::MinOf) {
             let t = self.bump();
             if !self.at(ItemType::LeftParen) {
-                self.unexpected("offset", "\"(\"");
+                self.unexpected_in_duration();
                 return None;
             }
             self.bump();
             let lhs = self.parse_duration_expr_bp(0)?;
             if !self.at(ItemType::Comma) {
-                self.unexpected("offset", "\",\"");
+                self.unexpected_in_duration();
                 return None;
             }
             self.bump();
             let rhs = self.parse_duration_expr_bp(0)?;
-            let right = self.eat(ItemType::RightParen);
-            let end_pos = right.map(|r| r.end).unwrap_or(self.cur.end);
+            let right = self.expect_duration_paren()?;
+            let end_pos = right.end;
             let inner = Expr::Duration(Box::new(DurationExpr {
                 op: t.item.typ,
                 lhs: Some(Box::new(lhs)),
@@ -2617,7 +2698,7 @@ impl ParserState {
             let t = self.bump();
             self.number_duration_literal(&t)
         } else {
-            self.unexpected("offset", "number, duration, step(), or range()");
+            self.unexpected_in_duration();
             return None;
         };
         if let Some(sign) = sign {
@@ -2625,7 +2706,7 @@ impl ParserState {
                 nl.val *= -1.0;
             }
             if duration_literal_out_of_range(nl.val) {
-                self.add_parse_errf(sign.range(), format_args!("duration out of range"));
+                self.add_reduce_errf(sign.range(), format_args!("duration out of range"));
                 return Some(Expr::NumberLiteral(NumberLiteral {
                     val: 0.0,
                     duration: false,
@@ -2636,7 +2717,7 @@ impl ParserState {
             return Some(Expr::NumberLiteral(nl));
         }
         if duration_literal_out_of_range(nl.val) {
-            self.add_parse_errf(nl.pos_range, format_args!("duration out of range"));
+            self.add_reduce_errf(nl.pos_range, format_args!("duration out of range"));
             return Some(Expr::NumberLiteral(NumberLiteral {
                 val: 0.0,
                 duration: false,
@@ -2711,8 +2792,8 @@ impl ParserState {
         if t.item.typ == ItemType::LeftParen {
             self.bump();
             let inner = self.parse_duration_expr_bp(0)?;
-            let right = self.eat(ItemType::RightParen);
-            let end_pos = right.map(|r| r.end).unwrap_or(self.cur.end);
+            let right = self.expect_duration_paren()?;
+            let end_pos = right.end;
             return Some(self.wrap_paren_duration_expr(inner, t.start, end_pos));
         }
         if t.item.typ == ItemType::Step || t.item.typ == ItemType::Range {
@@ -2722,14 +2803,11 @@ impl ParserState {
                 .is_none_or(|next| next.item.typ != ItemType::LeftParen)
             {
                 self.bump();
-                self.unexpected(
-                    "subquery or range selector",
-                    "number, duration, step(), or range()",
-                );
+                self.unexpected_in_duration();
                 return None;
             }
             self.bump();
-            self.expect_paren_pair("");
+            self.expect_paren_pair()?;
             return Some(Expr::Duration(Box::new(DurationExpr {
                 op: t.item.typ,
                 lhs: None,
@@ -2742,19 +2820,19 @@ impl ParserState {
         if t.item.typ == ItemType::MaxOf || t.item.typ == ItemType::MinOf {
             self.bump();
             if !self.at(ItemType::LeftParen) {
-                self.unexpected("duration expression", "\"(\"");
+                self.unexpected_in_duration();
                 return None;
             }
             self.bump();
             let lhs = self.parse_duration_expr_bp(0)?;
             if !self.at(ItemType::Comma) {
-                self.unexpected("duration expression", "\",\"");
+                self.unexpected_in_duration();
                 return None;
             }
             self.bump();
             let rhs = self.parse_duration_expr_bp(0)?;
-            let right = self.eat(ItemType::RightParen);
-            let end_pos = right.map(|r| r.end).unwrap_or(self.cur.end);
+            let right = self.expect_duration_paren()?;
+            let end_pos = right.end;
             return Some(Expr::Duration(Box::new(DurationExpr {
                 op: t.item.typ,
                 lhs: Some(Box::new(lhs)),
@@ -2769,7 +2847,7 @@ impl ParserState {
             let mut nl = self.number_duration_literal(&t);
             nl.duration = t.item.typ == ItemType::Duration;
             if duration_literal_out_of_range(nl.val) {
-                self.add_parse_errf(nl.pos_range, format_args!("duration out of range"));
+                self.add_reduce_errf(nl.pos_range, format_args!("duration out of range"));
                 return Some(Expr::NumberLiteral(NumberLiteral {
                     val: 0.0,
                     duration: false,
@@ -2778,22 +2856,24 @@ impl ParserState {
             }
             return Some(Expr::NumberLiteral(nl));
         }
-        self.unexpected("duration expression", "duration");
+        self.unexpected_in_duration();
         None
     }
 
-    fn expect_paren_pair(&mut self, context: &str) -> bool {
-        if !self.at(ItemType::LeftParen) {
-            self.unexpected(context, "\"(\"");
-            return false;
+    fn expect_paren_pair(&mut self) -> Option<()> {
+        if self.eat(ItemType::LeftParen).is_none() {
+            self.unexpected_in_duration();
+            return None;
         }
-        self.bump();
-        if !self.at(ItemType::RightParen) {
-            self.unexpected(context, "\")\"");
-            return false;
+        self.expect_duration_paren().map(|_| ())
+    }
+
+    fn expect_duration_paren(&mut self) -> Option<Token> {
+        let right = self.eat(ItemType::RightParen);
+        if right.is_none() {
+            self.unexpected_in_duration();
         }
-        self.bump();
-        true
+        right
     }
 
     fn wrap_paren_duration_expr(&mut self, expr: Expr, start: Pos, end: Pos) -> Expr {
@@ -2883,10 +2963,12 @@ impl ParserState {
             );
             return Some(expr.clone());
         }
+        self.duration_context = RANGE_CONTEXT;
         let range_expr = match self.parse_duration_expr_bp(0) {
             Some(e) => e,
             None => return Some(expr.clone()),
         };
+        self.check_positive_duration(&range_expr);
         if self.at(ItemType::RightBracket) {
             let right = self.bump();
             let mut err_msg = String::new();
@@ -2900,16 +2982,10 @@ impl ParserState {
                 err_msg = "ranges only allowed for vector selectors".to_string();
             }
             if !err_msg.is_empty() {
-                self.add_parse_err(PositionRange::new(left.start, right.end), err_msg);
+                self.add_reduce_err(PositionRange::new(left.start, right.end), err_msg);
             }
             let mut range_ns = 0i64;
             if let Expr::NumberLiteral(nl) = &range_expr {
-                if nl.val <= 0.0 {
-                    self.add_parse_errf(
-                        nl.pos_range,
-                        format_args!("duration must be greater than 0"),
-                    );
-                }
                 range_ns = (nl.val * 1e9).round() as i64;
             }
             let range_expr_opt = match &range_expr {
@@ -2927,8 +3003,12 @@ impl ParserState {
             self.bump();
             let mut step_expr = None;
             if !self.at(ItemType::RightBracket) {
+                self.duration_context = SUBQUERY_STEP_CONTEXT;
                 match self.parse_duration_expr_bp(0) {
-                    Some(e) => step_expr = Some(e),
+                    Some(e) => {
+                        self.check_positive_duration(&e);
+                        step_expr = Some(e);
+                    }
                     None => return Some(expr.clone()),
                 }
             }
@@ -2939,22 +3019,10 @@ impl ParserState {
             let right = self.bump();
             let mut range_ns = 0i64;
             if let Expr::NumberLiteral(nl) = &range_expr {
-                if nl.val <= 0.0 {
-                    self.add_parse_errf(
-                        nl.pos_range,
-                        format_args!("duration must be greater than 0"),
-                    );
-                }
                 range_ns = (nl.val * 1e9).round() as i64;
             }
             let mut step_ns = 0i64;
             if let Some(Expr::NumberLiteral(nl)) = &step_expr {
-                if nl.val <= 0.0 {
-                    self.add_parse_errf(
-                        nl.pos_range,
-                        format_args!("duration must be greater than 0"),
-                    );
-                }
                 step_ns = (nl.val * 1e9).round() as i64;
             }
             if self.deep_input {
@@ -3034,7 +3102,7 @@ impl ParserState {
         match expr {
             Expr::VectorSelector(vs) => {
                 if vs.original_offset_ns != 0 || vs.original_offset_expr.is_some() {
-                    self.add_parse_err(range, "offset may not be set multiple times");
+                    self.add_offset_err(range, "offset may not be set multiple times");
                     return;
                 }
                 vs.original_offset_ns = offset;
@@ -3043,26 +3111,26 @@ impl ParserState {
             Expr::MatrixSelector(ms) => match ms.vector_selector.as_mut() {
                 Expr::VectorSelector(vs) => {
                     if vs.original_offset_ns != 0 || vs.original_offset_expr.is_some() {
-                        self.add_parse_err(range, "offset may not be set multiple times");
+                        self.add_offset_err(range, "offset may not be set multiple times");
                         return;
                     }
                     vs.original_offset_ns = offset;
                     ms.end_pos = self.last_closing;
                 }
                 _ => {
-                    self.add_parse_err(range, "ranges only allowed for vector selectors");
+                    self.add_offset_err(range, "ranges only allowed for vector selectors");
                 }
             },
             Expr::Subquery(sq) => {
                 if sq.original_offset_ns != 0 || sq.original_offset_expr.is_some() {
-                    self.add_parse_err(range, "offset may not be set multiple times");
+                    self.add_offset_err(range, "offset may not be set multiple times");
                     return;
                 }
                 sq.original_offset_ns = offset;
                 sq.end_pos = self.last_closing;
             }
             _ => {
-                self.add_parse_err(
+                self.add_offset_err(
                     range,
                     "offset modifier must be preceded by an instant vector selector or range vector selector or a subquery",
                 );
@@ -3075,7 +3143,7 @@ impl ParserState {
         match expr {
             Expr::VectorSelector(vs) => {
                 if vs.original_offset_ns != 0 || vs.original_offset_expr.is_some() {
-                    self.add_parse_err(range, "offset may not be set multiple times");
+                    self.add_offset_err(range, "offset may not be set multiple times");
                     return;
                 }
                 vs.original_offset_expr = Some(Box::new(Expr::Duration(offset_expr)));
@@ -3084,26 +3152,26 @@ impl ParserState {
             Expr::MatrixSelector(ms) => match ms.vector_selector.as_mut() {
                 Expr::VectorSelector(vs) => {
                     if vs.original_offset_ns != 0 || vs.original_offset_expr.is_some() {
-                        self.add_parse_err(range, "offset may not be set multiple times");
+                        self.add_offset_err(range, "offset may not be set multiple times");
                         return;
                     }
                     vs.original_offset_expr = Some(Box::new(Expr::Duration(offset_expr)));
                     ms.end_pos = self.last_closing;
                 }
                 _ => {
-                    self.add_parse_err(range, "ranges only allowed for vector selectors");
+                    self.add_offset_err(range, "ranges only allowed for vector selectors");
                 }
             },
             Expr::Subquery(sq) => {
                 if sq.original_offset_ns != 0 || sq.original_offset_expr.is_some() {
-                    self.add_parse_err(range, "offset may not be set multiple times");
+                    self.add_offset_err(range, "offset may not be set multiple times");
                     return;
                 }
                 sq.original_offset_expr = Some(Box::new(Expr::Duration(offset_expr)));
                 sq.end_pos = self.last_closing;
             }
             _ => {
-                self.add_parse_err(
+                self.add_offset_err(
                     range,
                     "offset modifier must be preceded by an instant vector selector or range vector selector or a subquery",
                 );
@@ -3117,7 +3185,7 @@ impl ParserState {
             Expr::VectorSelector(vs) => {
                 vs.anchored = true;
                 if vs.smoothed {
-                    self.add_parse_err(
+                    self.add_reduce_err(
                         range,
                         "anchored and smoothed modifiers cannot be used together",
                     );
@@ -3127,7 +3195,7 @@ impl ParserState {
                 if let Expr::VectorSelector(vs) = ms.vector_selector.as_mut() {
                     vs.anchored = true;
                     if vs.smoothed {
-                        self.add_parse_err(
+                        self.add_reduce_err(
                             range,
                             "anchored and smoothed modifiers cannot be used together",
                         );
@@ -3135,10 +3203,10 @@ impl ParserState {
                 }
             }
             Expr::Subquery(_) => {
-                self.add_parse_err(range, "anchored modifier is not supported for subqueries");
+                self.add_reduce_err(range, "anchored modifier is not supported for subqueries");
             }
             _ => {
-                self.add_parse_err(range, "anchored modifier not implemented");
+                self.add_reduce_err(range, "anchored modifier not implemented");
             }
         }
     }
@@ -3149,7 +3217,7 @@ impl ParserState {
             Expr::VectorSelector(vs) => {
                 vs.smoothed = true;
                 if vs.anchored {
-                    self.add_parse_err(
+                    self.add_reduce_err(
                         range,
                         "anchored and smoothed modifiers cannot be used together",
                     );
@@ -3159,7 +3227,7 @@ impl ParserState {
                 if let Expr::VectorSelector(vs) = ms.vector_selector.as_mut() {
                     vs.smoothed = true;
                     if vs.anchored {
-                        self.add_parse_err(
+                        self.add_reduce_err(
                             range,
                             "anchored and smoothed modifiers cannot be used together",
                         );
@@ -3167,10 +3235,10 @@ impl ParserState {
                 }
             }
             Expr::Subquery(_) => {
-                self.add_parse_err(range, "smoothed modifier is not supported for subqueries");
+                self.add_reduce_err(range, "smoothed modifier is not supported for subqueries");
             }
             _ => {
-                self.add_parse_err(range, "smoothed modifier not implemented");
+                self.add_reduce_err(range, "smoothed modifier not implemented");
             }
         }
     }
@@ -3193,7 +3261,7 @@ impl ParserState {
             } else {
                 format!("{:.6}", ts)
             };
-            self.add_parse_errf(
+            self.add_reduce_errf(
                 expr.position_range(),
                 format_args!("timestamp out of bounds for @ modifier: {ts_str}"),
             );
@@ -3206,7 +3274,7 @@ impl ParserState {
                     || vs.start_or_end == ItemType::Start
                     || vs.start_or_end == ItemType::End
                 {
-                    self.add_parse_err(range, "@ <timestamp> may not be set multiple times");
+                    self.add_reduce_err(range, "@ <timestamp> may not be set multiple times");
                     return;
                 }
                 vs.timestamp = Some(timestamp_ms);
@@ -3218,14 +3286,14 @@ impl ParserState {
                         || vs.start_or_end == ItemType::Start
                         || vs.start_or_end == ItemType::End
                     {
-                        self.add_parse_err(range, "@ <timestamp> may not be set multiple times");
+                        self.add_reduce_err(range, "@ <timestamp> may not be set multiple times");
                         return;
                     }
                     vs.timestamp = Some(timestamp_ms);
                     ms.end_pos = self.last_closing;
                 }
                 _ => {
-                    self.add_parse_err(range, "ranges only allowed for vector selectors");
+                    self.add_reduce_err(range, "ranges only allowed for vector selectors");
                 }
             },
             Expr::Subquery(sq) => {
@@ -3233,14 +3301,14 @@ impl ParserState {
                     || sq.start_or_end == ItemType::Start
                     || sq.start_or_end == ItemType::End
                 {
-                    self.add_parse_err(range, "@ <timestamp> may not be set multiple times");
+                    self.add_reduce_err(range, "@ <timestamp> may not be set multiple times");
                     return;
                 }
                 sq.timestamp = Some(timestamp_ms);
                 sq.end_pos = self.last_closing;
             }
             _ => {
-                self.add_parse_err(
+                self.add_reduce_err(
                     range,
                     "@ modifier must be preceded by an instant vector selector or range vector selector or a subquery",
                 );
@@ -3256,7 +3324,7 @@ impl ParserState {
                     || vs.start_or_end == ItemType::Start
                     || vs.start_or_end == ItemType::End
                 {
-                    self.add_parse_err(range, "@ <timestamp> may not be set multiple times");
+                    self.add_reduce_err(range, "@ <timestamp> may not be set multiple times");
                     return;
                 }
                 vs.start_or_end = op.typ;
@@ -3268,14 +3336,14 @@ impl ParserState {
                         || vs.start_or_end == ItemType::Start
                         || vs.start_or_end == ItemType::End
                     {
-                        self.add_parse_err(range, "@ <timestamp> may not be set multiple times");
+                        self.add_reduce_err(range, "@ <timestamp> may not be set multiple times");
                         return;
                     }
                     vs.start_or_end = op.typ;
                     ms.end_pos = self.last_closing;
                 }
                 _ => {
-                    self.add_parse_err(range, "ranges only allowed for vector selectors");
+                    self.add_reduce_err(range, "ranges only allowed for vector selectors");
                 }
             },
             Expr::Subquery(sq) => {
@@ -3283,14 +3351,14 @@ impl ParserState {
                     || sq.start_or_end == ItemType::Start
                     || sq.start_or_end == ItemType::End
                 {
-                    self.add_parse_err(range, "@ <timestamp> may not be set multiple times");
+                    self.add_reduce_err(range, "@ <timestamp> may not be set multiple times");
                     return;
                 }
                 sq.start_or_end = op.typ;
                 sq.end_pos = self.last_closing;
             }
             _ => {
-                self.add_parse_err(
+                self.add_reduce_err(
                     range,
                     "@ modifier must be preceded by an instant vector selector or range vector selector or a subquery",
                 );
@@ -3322,7 +3390,7 @@ impl ParserState {
             ItemType::EqlRegex => MatchType::RegexMatch,
             ItemType::NeqRegex => MatchType::RegexNotMatch,
             _ => {
-                self.add_parse_err(operator.position_range(), "invalid operator");
+                self.add_reduce_errf(operator.position_range(), format_args!("invalid operator"));
                 return None;
             }
         };
@@ -3330,7 +3398,7 @@ impl ParserState {
             Ok(m) => Some(m),
             Err(e) => {
                 let range = PositionRange::new(label.pos, value.pos + value.val.len() as Pos);
-                self.add_parse_err(range, e.to_string());
+                self.add_reduce_errf(range, format_args!("{e}"));
                 None
             }
         }
@@ -3344,7 +3412,7 @@ impl ParserState {
         ) {
             Ok(m) => Some(m),
             Err(e) => {
-                self.add_parse_err(value.position_range(), e.to_string());
+                self.add_reduce_errf(value.position_range(), format_args!("{e}"));
                 None
             }
         }
@@ -3354,7 +3422,10 @@ impl ParserState {
         match unquote_string_bytes(s) {
             Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
             Err(e) => {
-                self.add_parse_errf(range, format_args!("error unquoting string {:?}: {}", s, e));
+                self.add_reduce_errf(
+                    range,
+                    format_args!("error unquoting string {}: {}", go_quote(s), e),
+                );
                 String::new()
             }
         }
@@ -3364,7 +3435,10 @@ impl ParserState {
         match unquote_string_bytes(s) {
             Ok(raw) => (String::from_utf8_lossy(&raw).into_owned(), raw),
             Err(e) => {
-                self.add_parse_errf(range, format_args!("error unquoting string {:?}: {}", s, e));
+                self.add_reduce_errf(
+                    range,
+                    format_args!("error unquoting string {}: {}", go_quote(s), e),
+                );
                 (String::new(), Vec::new())
             }
         }
@@ -3775,6 +3849,36 @@ fn is_valid_utf8_label_name(s: &str) -> bool {
     !s.is_empty()
 }
 
+/// Go's strconv `underscoreOK`: underscores must separate digits, or a base prefix and a digit.
+fn underscore_ok(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let (digits, prefixed) = match ["0b", "0o", "0x"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+    {
+        Some(rest) => (rest, true),
+        None => (lower.as_str(), false),
+    };
+    let hex = lower.starts_with("0x");
+    let mut last = if prefixed { '0' } else { '^' };
+    for c in digits.chars() {
+        if c.is_ascii_digit() || (hex && c.is_ascii_hexdigit()) {
+            last = '0';
+        } else if c == '_' {
+            if last != '0' {
+                return false;
+            }
+            last = '_';
+        } else {
+            if last == '_' {
+                return false;
+            }
+            last = '!';
+        }
+    }
+    last != '_'
+}
+
 fn parse_go_int(s: &str) -> Result<i64, String> {
     if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return i64::from_str_radix(rest, 16).map_err(|e| e.to_string());
@@ -3819,9 +3923,15 @@ fn parse_go_float(s: &str) -> Result<f64, String> {
         let mut exp = 0i32;
         let mut parts = rest.splitn(2, ['p', 'P']);
         let base = parts.next().unwrap_or("");
-        if let Some(e) = parts.next() {
-            exp = e.parse().map_err(|_| "invalid exponent".to_string())?;
-        }
+        let Some(e) = parts.next() else {
+            return Err(format!(
+                "strconv.ParseFloat: parsing {}: invalid syntax",
+                go_quote(s)
+            ));
+        };
+        exp += e
+            .parse::<i32>()
+            .map_err(|_| "invalid exponent".to_string())?;
         let mut dot_seen = false;
         let mut frac_digits = 0;
         for c in base.chars() {
@@ -3834,7 +3944,12 @@ fn parse_go_float(s: &str) -> Result<f64, String> {
                 frac_digits += 1;
             }
         }
-        let int = i64::from_str_radix(&mantissa, 16).map_err(|e| e.to_string())?;
+        let int = i64::from_str_radix(&mantissa, 16).map_err(|_| {
+            format!(
+                "strconv.ParseFloat: parsing {}: invalid syntax",
+                go_quote(s)
+            )
+        })?;
         return Ok(sign * int as f64 * 2f64.powi(exp - frac_digits * 4));
     }
     match s.parse::<f64>() {
@@ -3895,6 +4010,16 @@ enum HistValue {
     Hint(ItemType),
 }
 
+const RANGE_CONTEXT: (&str, &str) = (
+    "subquery or range selector",
+    "number, duration, step(), or range()",
+);
+const SUBQUERY_STEP_CONTEXT: (&str, &str) = (
+    "subquery selector",
+    "number, duration, step(), range(), or \"]\"",
+);
+const OFFSET_CONTEXT: (&str, &str) = ("offset", "number, duration, step(), or range()");
+
 fn is_function_name_token(typ: ItemType) -> bool {
     matches!(
         typ,
@@ -3905,11 +4030,65 @@ fn is_function_name_token(typ: ItemType) -> bool {
             | ItemType::Range
             | ItemType::MaxOf
             | ItemType::MinOf
-            | ItemType::Atan2
+    )
+}
+
+/// `metric_identifier` in generated_parser.y.
+fn is_metric_identifier(typ: ItemType) -> bool {
+    matches!(
+        typ,
+        ItemType::Avg
             | ItemType::BitAnd
             | ItemType::BitOr
             | ItemType::BitXor
+            | ItemType::BottomK
+            | ItemType::By
+            | ItemType::Count
+            | ItemType::CountValues
+            | ItemType::Fill
+            | ItemType::FillLeft
+            | ItemType::FillRight
+            | ItemType::Group
+            | ItemType::Identifier
+            | ItemType::Land
+            | ItemType::Lor
+            | ItemType::Lunless
+            | ItemType::Max
+            | ItemType::MetricIdentifier
+            | ItemType::Min
+            | ItemType::Offset
+            | ItemType::Quantile
+            | ItemType::Stddev
+            | ItemType::Stdvar
+            | ItemType::Sum
+            | ItemType::TopK
+            | ItemType::Without
+            | ItemType::Start
+            | ItemType::End
+            | ItemType::LimitK
+            | ItemType::LimitRatio
+            | ItemType::Step
+            | ItemType::Range
+            | ItemType::Anchored
+            | ItemType::Smoothed
+            | ItemType::MaxOf
+            | ItemType::MinOf
     )
+}
+
+fn starts_expr(typ: ItemType) -> bool {
+    is_metric_identifier(typ)
+        || is_function_name_token(typ)
+        || matches!(
+            typ,
+            ItemType::LeftParen
+                | ItemType::LeftBrace
+                | ItemType::Add
+                | ItemType::Sub
+                | ItemType::Number
+                | ItemType::Duration
+                | ItemType::String
+        )
 }
 
 // unary_op expr %prec MUL: the unary operator binds like MUL, so the operand

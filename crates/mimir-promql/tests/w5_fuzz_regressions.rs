@@ -236,3 +236,16 @@ fn date_functions_wrap_like_go_for_nan_and_infinite_inputs() {
     let s = vec![series("m", &[], &[(60_000, f64::NEG_INFINITY)])];
     assert_eq!(vector(instant(s, "day_of_month(m)", 60_000))[0].1, 4.0);
 }
+
+#[test]
+fn syntax_error_inside_an_aggregation_names_the_aggregation() {
+    let q = Arc::new(StaticSeries::new(Vec::new()));
+    let err = engine()
+        .new_instant_query(q, None, "sum(a + on(job) group_left (c))", 0)
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "1:31: parse error: unexpected \")\" in aggregation"
+    );
+}
