@@ -4676,7 +4676,18 @@ fn changes_metric_schema(op: ItemType) -> bool {
     )
 }
 
-fn drop_metadata_labels(metric: &Labels) -> Labels {
+pub(super) fn drop_metadata_labels(metric: &Labels) -> Labels {
+    // DropReserved in labels_stringlabels.go indexes the first byte of the label name, which panics
+    // on the empty name that histogram_quantiles can create. `exec` returns the panic as an error.
+    if metric
+        .iter()
+        .next()
+        .is_some_and(|(name, _)| name.is_empty())
+    {
+        std::panic::resume_unwind(Box::new(EngineError::Other(
+            "unexpected error: runtime error: index out of range [0] with length 0".to_string(),
+        )));
+    }
     metric.drop_reserved(|name| name == METRIC_NAME || name == "__type__" || name == "__unit__")
 }
 

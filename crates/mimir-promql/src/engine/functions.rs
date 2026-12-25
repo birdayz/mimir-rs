@@ -154,7 +154,7 @@ fn drop_metric_name_if_needed(metric: &Labels, delayed: bool) -> Labels {
     if delayed {
         metric.clone()
     } else {
-        metric.drop_reserved(|name| name == METRIC_NAME || name == "__type__" || name == "__unit__")
+        super::engine::drop_metadata_labels(metric)
     }
 }
 
@@ -920,11 +920,12 @@ fn func_start_timestamp(
         .map(|s| s.floats.clone())
         .unwrap_or_default();
     for (i, el) in v[0].iter().enumerate() {
+        let metric = drop_metric_name_if_needed(&el.metric, enh.enable_delayed_name_removal);
         if i >= sts.len() {
             continue;
         }
         out.push(Sample {
-            metric: drop_metric_name_if_needed(&el.metric, enh.enable_delayed_name_removal),
+            metric,
             f: sts[i] as f64 / 1000.0,
             drop_name: true,
             ..Sample::float(Labels::empty(), 0, 0.0)
