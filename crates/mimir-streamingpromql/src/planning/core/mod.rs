@@ -1067,16 +1067,12 @@ impl Node for FunctionCall {
                     .args
                     .first()
                     .map(|first| info_select_timestamp_and_offset(first.as_ref()))
-                    .unwrap_or((None, Duration::ZERO, false));
+                    .unwrap_or((None, 0, false));
                 let (min_t, max_t) = compute_queried_time_range(
                     query_time_range,
                     if uniform { ts } else { None },
                     Duration::ZERO,
-                    if uniform {
-                        i64::try_from(offset.as_millis()).unwrap_or(i64::MAX)
-                    } else {
-                        0
-                    },
+                    if uniform { offset / 1_000_000 } else { 0 },
                     lookback_delta,
                     false,
                     false,
@@ -2070,11 +2066,11 @@ pub fn compute_queried_time_range(
     (min_t, max_t)
 }
 
-pub(crate) fn info_select_timestamp_and_offset(node: &dyn Node) -> (Option<i64>, Duration, bool) {
+pub(crate) fn info_select_timestamp_and_offset(node: &dyn Node) -> (Option<i64>, i64, bool) {
     fn inspect(
         node: &dyn Node,
-        enclosing: &mut Vec<(Option<i64>, Duration)>,
-        first: &mut Option<(Option<i64>, Duration)>,
+        enclosing: &mut Vec<(Option<i64>, i64)>,
+        first: &mut Option<(Option<i64>, i64)>,
         uniform: &mut bool,
         found: &mut bool,
         reference_free: &mut bool,
@@ -2100,13 +2096,13 @@ pub(crate) fn info_select_timestamp_and_offset(node: &dyn Node) -> (Option<i64>,
                 let mut offset = node
                     .as_any()
                     .downcast_ref::<VectorSelector>()
-                    .map(|v| duration_from_proto(&v.details.offset))
+                    .map(|v| duration_nanos_from_proto(&v.details.offset))
                     .or_else(|| {
                         node.as_any()
                             .downcast_ref::<MatrixSelector>()
-                            .map(|m| duration_from_proto(&m.details.offset))
+                            .map(|m| duration_nanos_from_proto(&m.details.offset))
                     })
-                    .unwrap_or(Duration::ZERO);
+                    .unwrap_or(0);
                 let mut ts = ts;
                 for (subquery_ts, subquery_offset) in enclosing.iter().rev() {
                     if ts.is_none() {
@@ -2122,8 +2118,10 @@ pub(crate) fn info_select_timestamp_and_offset(node: &dyn Node) -> (Option<i64>,
                     if f.0.is_none() || reference.0.is_none() {
                         f.0.is_none() && reference.0.is_none() && f.1 == reference.1
                     } else {
-                        f.0.unwrap_or(0) - f.1.as_millis() as i64
-                            == reference.0.unwrap_or(0) - reference.1.as_millis() as i64
+                        let nanos = |r: (Option<i64>, i64)| {
+                            i128::from(r.0.unwrap_or(0)) * 1_000_000 - i128::from(r.1)
+                        };
+                        nanos(f) == nanos(reference)
                     }
                 }) {
                 } else {
@@ -2139,8 +2137,8 @@ pub(crate) fn info_select_timestamp_and_offset(node: &dyn Node) -> (Option<i64>,
             enclosing.push((
                 subquery.and_then(|s| timestamp_from_proto(s.details.timestamp.as_ref())),
                 subquery
-                    .map(|s| duration_from_proto(&s.details.offset))
-                    .unwrap_or(Duration::ZERO),
+                    .map(|s| duration_nanos_from_proto(&s.details.offset))
+                    .unwrap_or(0),
             ));
         }
         let mut has_selector = false;
@@ -2172,9 +2170,9 @@ pub(crate) fn info_select_timestamp_and_offset(node: &dyn Node) -> (Option<i64>,
         &mut reference_free,
     );
     if !found {
-        return (None, Duration::ZERO, false);
+        return (None, 0, false);
     }
-    let (ts, offset) = first.unwrap_or((None, Duration::ZERO));
+    let (ts, offset) = first.unwrap_or((None, 0));
     (ts, offset, uniform && !reference_free)
 }
 

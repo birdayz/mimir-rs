@@ -981,10 +981,7 @@ fn materialize_function(
             crate::planning::core::info_select_timestamp_and_offset(node.args[0].as_ref());
         if uniform {
             if let Some(FunctionOperator::Info(info)) = args.get_mut(1) {
-                info.set_timestamp_and_offset(
-                    timestamp,
-                    i64::try_from(offset.as_millis()).unwrap_or(i64::MAX),
-                );
+                info.set_timestamp_and_offset(timestamp, offset / 1_000_000);
             }
         }
     }
