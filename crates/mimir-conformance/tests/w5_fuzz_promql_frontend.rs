@@ -1385,28 +1385,43 @@ fn is_evaluated_at_one_step(expr: &mimir_promql::Expr, steps: Steps) -> bool {
 /// The names of the metrics that `explained_by_map_order` puts in place of expressions.
 const MAP_ORDERED_METRIC: &str = "map_ordered_";
 
-/// Whether `expr` is what `explained_by_map_order` puts in place of an expression. Its series stay
-/// unique, so Go keeps their order.
-fn is_replacement(expr: &mimir_promql::Expr) -> bool {
-    match expr {
-        mimir_promql::Expr::Call(c) if c.func.name == "label_replace" => match &c.args.0[0] {
-            mimir_promql::Expr::VectorSelector(v) => v.name.starts_with(MAP_ORDERED_METRIC),
-            inner => is_replacement(inner),
-        },
-        _ => false,
+/// The label that shows the metric name of a series which is dropped at the end of the query.
+const VISIBLE_NAME: &str = "visible_name";
+
+/// `q` with the metric name of each series also in `VISIBLE_NAME`.
+///
+/// With delayed name removal, names are dropped once, from the result of the whole query: vendored
+/// promql/engine.go, Eval and cleanupMetricLabels, and streamingpromql/planning.go,
+/// insertDropNameOperator. `label_replace` runs before that. It keeps the order of the series, and
+/// whether their name is dropped unless it writes the name itself: vendored promql/functions.go,
+/// evalLabelReplace, and streamingpromql/operators/functions/label.go.
+fn with_visible_names(q: &Q) -> Q {
+    Q {
+        expr: format!(
+            r#"label_replace({}, "{VISIBLE_NAME}", "$1", "__name__", "(.*)")"#,
+            q.expr
+        ),
+        ..q.clone()
     }
 }
 
-/// How many expressions below `expr` could still be replaced.
-fn replaceable_exprs(expr: &mimir_promql::Expr) -> usize {
-    use mimir_promql::Expr;
-    if is_replacement(expr) {
-        return 0;
+/// The result of `with_visible_names` as it was before names were dropped.
+fn restore_names(mut r: XResult) -> XResult {
+    let vector = r
+        .vector
+        .iter_mut()
+        .map(|s| (&mut s.metric, &mut s.drop_name));
+    let matrix = r
+        .matrix
+        .iter_mut()
+        .map(|s| (&mut s.metric, &mut s.drop_name));
+    for (metric, drop_name) in vector.chain(matrix) {
+        if let Some(name) = metric.remove(VISIBLE_NAME) {
+            *drop_name = !metric.contains_key("__name__");
+            metric.insert("__name__".into(), name);
+        }
     }
-    usize::from(matches!(
-        expr,
-        Expr::Aggregate(_) | Expr::Binary(_) | Expr::Call(_)
-    )) + expr.children().iter().map(replaceable_exprs).sum::<usize>()
+    r
 }
 
 /// `pos`, extended until its parentheses are balanced: the position of a duration expression does not
@@ -1433,9 +1448,63 @@ struct MapOrderProof<'a> {
     series: &'a [GenSeries],
     query: &'a Q,
     rust: RustEval<'a>,
+    /// What stands in the query in place of expressions. Their series are unique, so Go keeps their
+    /// order.
+    replacements: &'a [String],
 }
 
 impl MapOrderProof<'_> {
+    fn text(&self, expr: &mimir_promql::Expr) -> &str {
+        let pos = expr.position_range();
+        &self.query.expr[pos.start as usize..pos.end as usize]
+    }
+
+    fn is_replacement(&self, expr: &mimir_promql::Expr) -> bool {
+        self.replacements.iter().any(|r| r == self.text(expr))
+    }
+
+    /// How many expressions below `expr` could still be replaced.
+    fn replaceable_exprs(&self, expr: &mimir_promql::Expr) -> usize {
+        use mimir_promql::Expr;
+        if self.is_replacement(expr) {
+            return 0;
+        }
+        let children = expr.children();
+        usize::from(matches!(
+            expr,
+            Expr::Aggregate(_) | Expr::Binary(_) | Expr::Call(_)
+        )) + children
+            .iter()
+            .map(|c| self.replaceable_exprs(c))
+            .sum::<usize>()
+    }
+
+    /// The results of `queries` before names are dropped.
+    fn go_with_names(&self, queries: &[Q]) -> Vec<XResult> {
+        let visible: Vec<_> = queries.iter().map(with_visible_names).collect();
+        let delayed = self.query.delayed;
+        go_results(
+            self.engine,
+            self.series,
+            if delayed { &visible } else { queries },
+        )
+        .into_iter()
+        .zip(queries)
+        .map(|(r, q)| canonicalise(restore_names(r), &q.order()))
+        .collect()
+    }
+
+    /// The result of `q` before names are dropped.
+    fn rust_with_names(&self, q: &Q) -> XResult {
+        let series = sorted_series(self.series);
+        let r = if self.query.delayed {
+            restore_names((self.rust)(self.engine, &with_visible_names(q), &series))
+        } else {
+            (self.rust)(self.engine, q, &series)
+        };
+        canonicalise(r, &q.order())
+    }
+
     /// The step that Go evaluates `step()` with, which is the one of the whole query also within a
     /// subquery, and zero for an instant query: vendored promql/engine.go, PreprocessExpr.
     fn context_step_ms(&self) -> i64 {
@@ -1611,16 +1680,9 @@ impl MapOrderProof<'_> {
             expr: format!("last_over_time(({part})[{0}ms:{0}ms])", steps.step_ms),
             ..self.query.clone()
         });
-        let order = queries[0].order();
-        let rust = (self.rust)(self.engine, &queries[0], &sorted_series(self.series));
-        let rust = canonicalise(rust, &order);
-        let [mut go, mut replaced] = <[XResult; 2]>::try_from(
-            go_results(self.engine, self.series, &queries)
-                .into_iter()
-                .map(|r| canonicalise(r, &order))
-                .collect::<Vec<_>>(),
-        )
-        .expect("one result per query");
+        let rust = self.rust_with_names(&queries[0]);
+        let [mut go, mut replaced] =
+            <[XResult; 2]>::try_from(self.go_with_names(&queries)).expect("one result per query");
         if go != rust || go.kind == "error" {
             return Err(format!(
                 "{:?} differs or fails: {}",
@@ -1686,7 +1748,11 @@ impl MapOrderProof<'_> {
             self.part(pos.start as usize..pos.end as usize, steps)
         };
         let parts = [part(&call.args.0[0])?, part(expr)?];
-        let results = go_results(self.engine, self.series, &parts);
+        let results = self.go_with_names(&parts);
+        if results[0].kind == "error" {
+            // It returns the error of its operand and merges nothing.
+            return Ok(false);
+        }
         for (part, result) in parts.iter().zip(&results) {
             if result.kind != "matrix" {
                 return Err(format!("{:?} returns {:?}", part.expr, result.error));
@@ -1703,7 +1769,7 @@ fn innermost_map_ordered(
     expr: &mimir_promql::Expr,
     steps: Steps,
 ) -> Result<Option<(std::ops::Range<usize>, Steps)>, String> {
-    if is_replacement(expr) {
+    if proof.is_replacement(expr) {
         return Ok(None);
     }
     let mut child_steps = steps;
@@ -1728,14 +1794,23 @@ fn innermost_map_ordered(
     Ok(Some((pos.start as usize..pos.end as usize, steps)))
 }
 
-/// `matrix` with the labels the series have once names are dropped, sorted by them.
-fn with_final_labels(mut matrix: Vec<XSeries>) -> Vec<XSeries> {
+/// `matrix` with the labels the series have once names are dropped, sorted by them. Without delayed
+/// name removal, Go sets `drop_name` too but does not drop names at the end of the query.
+fn with_final_labels(mut matrix: Vec<XSeries>, delayed: bool) -> Vec<XSeries> {
     for s in &mut matrix {
-        if std::mem::take(&mut s.drop_name) {
+        if std::mem::take(&mut s.drop_name) && delayed {
             s.metric.remove("__name__");
         }
     }
     matrix.sort_by(|a, b| a.metric.cmp(&b.metric));
+    matrix
+}
+
+/// `matrix`, where no series without a name has it dropped later.
+fn without_unused_drops(mut matrix: Vec<XSeries>) -> Vec<XSeries> {
+    for s in &mut matrix {
+        s.drop_name &= s.metric.contains_key("__name__");
+    }
     matrix
 }
 
@@ -1760,9 +1835,17 @@ fn explained_by_map_order(
     let mut series = series.to_vec();
     let order = q.order();
     let mut replaceable = usize::MAX;
+    let mut replacements = Vec::new();
     for n in 0.. {
         let expr = parse(&q_now.expr)?;
-        let left = replaceable_exprs(&expr);
+        let proof = MapOrderProof {
+            engine,
+            series: &series,
+            query: &q_now,
+            rust,
+            replacements: &replacements,
+        };
+        let left = proof.replaceable_exprs(&expr);
         if left >= replaceable {
             return Err(format!(
                 "no progress after {n} replacements: {:?}",
@@ -1777,12 +1860,6 @@ fn explained_by_map_order(
         };
         let top = without_parens(&expr).position_range();
         let top = top.start as usize..top.end as usize;
-        let proof = MapOrderProof {
-            engine,
-            series: &series,
-            query: &q_now,
-            rust,
-        };
         let found = innermost_map_ordered(&proof, &expr, steps)?
             .filter(|(range, _)| *range != top || !matches!(order, Order::WithinGroups { .. }));
         let Some((range, steps)) = found else {
@@ -1792,10 +1869,8 @@ fn explained_by_map_order(
             break;
         };
         let part = proof.part(range.clone(), steps)?;
-        let go = go_results(engine, &series, std::slice::from_ref(&part)).remove(0);
-        let go = canonicalise(go, &part.order());
-        let got = rust(engine, &part, &sorted_series(&series));
-        let got = canonicalise(got, &part.order());
+        let go = proof.go_with_names(std::slice::from_ref(&part)).remove(0);
+        let got = proof.rust_with_names(&part);
         if go != got {
             return Err(format!(
                 "{:?} differs on its own: {}",
@@ -1815,11 +1890,9 @@ fn explained_by_map_order(
             instant: true,
             ..part.clone()
         };
-        if let order @ Order::WithinGroups { .. } = once.order() {
-            let go = go_results(engine, &series, std::slice::from_ref(&once)).remove(0);
-            let go = canonicalise(go, &order);
-            let got = rust(engine, &once, &sorted_series(&series));
-            let got = canonicalise(got, &order);
+        if let Order::WithinGroups { .. } = once.order() {
+            let go = proof.go_with_names(std::slice::from_ref(&once)).remove(0);
+            let got = proof.rust_with_names(&once);
             if go != got {
                 return Err(format!(
                     "{:?} differs within a group: {}",
@@ -1831,10 +1904,35 @@ fn explained_by_map_order(
         let name = format!("{MAP_ORDERED_METRIC}{n}");
         let mut restored = std::collections::BTreeSet::new();
         let returns_histograms = go.matrix.iter().any(|s| !s.hists.is_empty());
-        let expected = with_final_labels(go.matrix.clone());
+        // Names that are dropped at the end of the query are visible to the rest of it.
+        let is_dropped_later = |s: &&XSeries| s.drop_name && s.metric.contains_key("__name__");
+        let mut dropped_later = go.matrix.iter().filter(is_dropped_later).peekable();
+        let mut carries_names = q.delayed && dropped_later.peek().is_some();
+        // The replacement negates twice to have names dropped, which turns histograms into gauges.
+        if carries_names
+            && dropped_later
+                .flat_map(|s| &s.hists)
+                .any(|h| h.reset_hint != CounterResetHint::GaugeType as u32)
+        {
+            let mut rest = q_now.expr.clone();
+            rest.replace_range(range.clone(), "");
+            if rest.contains("__name__") || calls_info(&expr) {
+                return Err(format!(
+                    "cannot carry the names of the histograms of {:?}",
+                    part.expr
+                ));
+            }
+            carries_names = false;
+        }
+        let expected = if carries_names {
+            without_unused_drops(go.matrix.clone())
+        } else {
+            with_final_labels(go.matrix.clone(), q.delayed)
+        };
         for s in go.matrix {
             let mut labels = s.metric.clone();
-            if s.drop_name {
+            let drop_name = q.delayed && s.drop_name;
+            if drop_name && !carries_names {
                 labels.remove("__name__");
             }
             if let Some(labels) = restored.replace(labels) {
@@ -1855,7 +1953,9 @@ fn explained_by_map_order(
             }
             let mut labels = s.metric;
             if let Some(original) = labels.insert("__name__".into(), name.clone()) {
-                if !s.drop_name {
+                if carries_names && drop_name {
+                    labels.insert("dropped_name".into(), original);
+                } else if !drop_name {
                     labels.insert("original_name".into(), original);
                 }
             }
@@ -1876,27 +1976,50 @@ fn explained_by_map_order(
             }
             series.push(stored);
         }
+        // Negation works in place and has the name of every series dropped later: vendored
+        // promql/engine.go, eval of a UnaryExpr. Writing a name undoes that.
+        let input = if carries_names {
+            format!(
+                r#"label_replace(-(-label_replace({name}, "__name__", "$1", "dropped_name", "(.*)")), "dropped_name", "", "", "")"#
+            )
+        } else {
+            name
+        };
+        // Without a name to restore, this removes the one of the stored metric.
+        let names = if carries_names { "(.+)" } else { "(.*)" };
         let replacement = format!(
-            r#"label_replace(label_replace({name}, "__name__", "$1", "original_name", "(.*)"), "original_name", "", "", "")"#
+            r#"label_replace(label_replace({input}, "__name__", "$1", "original_name", "{names}"), "original_name", "", "", "")"#
         );
-        if returns_histograms {
+        if returns_histograms || carries_names {
             let stored = Q {
                 expr: replacement.clone(),
                 ..part.clone()
             };
-            let go = go_results(engine, &series, std::slice::from_ref(&stored)).remove(0);
-            let got = rust(engine, &stored, &sorted_series(&series));
+            let proof = MapOrderProof {
+                engine,
+                series: &series,
+                query: &q_now,
+                rust,
+                replacements: &replacements,
+            };
+            let go = proof.go_with_names(std::slice::from_ref(&stored)).remove(0);
+            let got = proof.rust_with_names(&stored);
             for (side, r) in [("Go", go), ("Rust", got)] {
-                let r = canonicalise(r, &stored.order());
-                if r.kind != "matrix" || with_final_labels(r.matrix) != expected {
+                let read = if carries_names {
+                    without_unused_drops(r.matrix)
+                } else {
+                    with_final_labels(r.matrix, q.delayed)
+                };
+                if r.kind != "matrix" || read != expected {
                     return Err(format!(
-                        "{side} does not read back the histograms of {:?}: {}",
+                        "{side} does not read back the series of {:?}: {}",
                         part.expr, r.error
                     ));
                 }
             }
         }
         q_now.expr.replace_range(range, &replacement);
+        replacements.push(replacement);
     }
     let go = go_results(engine, &series, std::slice::from_ref(&q_now)).remove(0);
     let go = canonicalise(go, &order);
@@ -3234,6 +3357,7 @@ fn map_order_proof_follows_prometheus() {
             series: &series,
             query: &query,
             rust: &rust_result,
+            replacements: &[],
         };
         let expr = parse(expr).unwrap();
         proof.merges_series(&expr, steps)
@@ -3300,6 +3424,7 @@ fn map_order_proof_evaluates_duration_expressions() {
                 series: &series,
                 query: &query,
                 rust: &rust_result,
+                replacements: &[],
             };
             let mimir_promql::Expr::Call(call) = parse(&query.expr).unwrap() else {
                 panic!("{:?} is not a call", query.expr);
@@ -3327,6 +3452,7 @@ fn map_order_proof_evaluates_duration_expressions() {
         series: &series,
         query: &query,
         rust: &rust_result,
+        replacements: &[],
     };
     let mimir_promql::Expr::Call(call) = parse(&query.expr).unwrap() else {
         panic!("{:?} is not a call", query.expr);
@@ -3521,6 +3647,185 @@ fn map_order_proof_stores_histograms() {
         ..h
     };
     assert!(nan.to_finite_float_histogram().is_none());
+}
+
+/// Sweep seed 37460018546: `limitk` picks among series that differ only in a name which is dropped
+/// later. Whether the query fails depends on what it picks.
+#[test]
+fn map_order_proof_carries_names_that_are_dropped_later() {
+    oracle_bin_ready();
+    let mut series = Vec::new();
+    for (i, (name, job)) in [
+        ("ha", "a"),
+        ("hb", "a"),
+        ("hc", "a"),
+        ("ha", "b"),
+        ("hb", "b"),
+        ("g", "a"),
+        ("g", "b"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut s = GenSeries::new(&[("__name__", name), ("job", job)]);
+        for n in 0..12 {
+            s.floats
+                .push((n * 60_000, ((n + 1) as f64 * (i + 1) as f64).to_bits()));
+        }
+        series.push(s);
+    }
+    let q = |expr: &str| Q {
+        expr: expr.into(),
+        start_ms: 0,
+        end_ms: 600_000,
+        step_ms: 60_000,
+        instant: false,
+        delayed: true,
+    };
+    let explain =
+        |expr: &str, rust: RustEval| explained_by_map_order("prometheus", &series, &q(expr), rust);
+    let part = r#"({__name__=~"h.*"} + start())"#;
+    let exprs = [
+        format!("limitk by (job) (1, {part})"),
+        format!("limitk by (job) (2, {part})"),
+        format!("limitk by (__name__) (1, {part})"),
+        format!("limitk by (job) (1, {part} or g)"),
+        format!(r#"label_replace(limitk by (job) (2, {part}), "was", "$1", "__name__", "(.*)")"#),
+    ];
+    for expr in &exprs {
+        assert_eq!(Ok(()), explain(expr, &rust_result), "{expr}");
+    }
+    let alone = go_results("prometheus", &series, &[q(part)]).remove(0);
+    assert_eq!(
+        "vector cannot contain metrics with the same labelset",
+        alone.error
+    );
+
+    let drops_names_early = |engine: &str, q: &Q, series: &[GenSeries]| {
+        let delayed = q.delayed && !q.expr.contains("limitk");
+        rust_result(
+            engine,
+            &Q {
+                delayed,
+                ..q.clone()
+            },
+            series,
+        )
+    };
+    let wrong_name = |engine: &str, q: &Q, series: &[GenSeries]| {
+        let mut r = rust_result(engine, q, series);
+        if !q.expr.contains("limitk") {
+            let s = r.matrix.last_mut().expect("the part returns series");
+            s.metric.insert(VISIBLE_NAME.into(), "other".into());
+        }
+        r
+    };
+    let keeps_name = |engine: &str, q: &Q, series: &[GenSeries]| {
+        let mut r = rust_result(engine, q, series);
+        if !q.expr.contains("limitk") && q.expr.contains(MAP_ORDERED_METRIC) {
+            let s = r.matrix.last_mut().expect("the part returns series");
+            let name = s.metric[VISIBLE_NAME].clone();
+            s.metric.insert("__name__".into(), name);
+        }
+        r
+    };
+    let wrongs: [(RustEval, &str); 3] = [
+        (&drops_names_early, "limitk by (job) (2, (label_replace("),
+        (&wrong_name, "differs on its own"),
+        (&keeps_name, "Rust does not read back"),
+    ];
+    for (wrong, expected) in wrongs {
+        let error = explain(&exprs[1], wrong).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+/// Sweep seed 37460018546: without delayed name removal, the quantiles in `__name__` stay.
+#[test]
+fn map_order_proof_keeps_names_without_delayed_removal() {
+    oracle_bin_ready();
+    let mut series = Vec::new();
+    for job in ["a", "b"] {
+        for (i, le) in ["1", "2", "4", "+Inf"].iter().enumerate() {
+            let mut s = GenSeries::new(&[("__name__", "b"), ("job", job), ("le", le)]);
+            for n in 0..10 {
+                s.floats
+                    .push((n * 60_000, (((n + 1) * (i as i64 + 1)) as f64).to_bits()));
+            }
+            series.push(s);
+        }
+    }
+    let explain = |rust: RustEval| {
+        let q = Q {
+            expr: r#"limitk by (job) (2, histogram_quantiles(b, "__name__", 0.1, 0.5, 0.9))"#
+                .into(),
+            start_ms: 0,
+            end_ms: 540_000,
+            step_ms: 60_000,
+            instant: false,
+            delayed: false,
+        };
+        explained_by_map_order("prometheus", &series, &q, rust)
+    };
+    assert_eq!(Ok(()), explain(&rust_result));
+
+    let loses_name = |engine: &str, q: &Q, series: &[GenSeries]| {
+        let mut r = rust_result(engine, q, series);
+        if q.expr.contains("limitk") {
+            r.matrix[0].metric.remove("__name__");
+        }
+        r
+    };
+    let error = explain(&loses_name).unwrap_err();
+    assert!(error.contains("differs"), "{error}");
+
+    let flagged = XSeries {
+        metric: [("__name__".to_string(), "0.1".to_string())].into(),
+        drop_name: true,
+        ..Default::default()
+    };
+    let named = |delayed| {
+        with_final_labels(vec![flagged.clone()], delayed)[0]
+            .metric
+            .len()
+    };
+    assert_eq!((1, 0), (named(false), named(true)));
+}
+
+/// Sweep seed 436940017308: the operand of `label_replace` fails, with two of the series that
+/// `count_values` returns in map order.
+#[test]
+fn map_order_proof_accepts_the_error_of_a_replaced_operand() {
+    oracle_bin_ready();
+    let mut series = Vec::new();
+    for i in 0..6 {
+        let inst = i.to_string();
+        for (name, value) in [("g", i as f64 * 1.5), ("e", 1.0)] {
+            let mut s = GenSeries::new(&[("__name__", name), ("inst", &inst)]);
+            s.floats.push((0, value.to_bits()));
+            series.push(s);
+        }
+    }
+    let explain = |rust: RustEval| {
+        let q = Q {
+            expr: r#"label_replace((count_values by () ("v", g) atan2 on(job) group_right e), "__name__", "1y", "nope", "(a)")"#.into(),
+            start_ms: 0,
+            end_ms: 0,
+            step_ms: 60_000,
+            instant: true,
+            delayed: false,
+        };
+        explained_by_map_order("prometheus", &series, &q, rust)
+    };
+    assert_eq!(Ok(()), explain(&rust_result));
+
+    let wrong_side = |engine: &str, q: &Q, series: &[GenSeries]| {
+        let mut r = rust_result(engine, q, series);
+        r.error = r.error.replace("left hand-side", "right hand-side");
+        r
+    };
+    let error = explain(&wrong_side).unwrap_err();
+    assert!(error.contains(" differs: "), "{error}");
 }
 
 /// Sweep seed 1600199: `topk` picks among equal values in the map order of `info`.
