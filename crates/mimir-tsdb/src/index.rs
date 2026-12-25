@@ -19,9 +19,9 @@ use crate::encoding::{Decbuf, Encbuf, EncodingError};
 use crate::labels::{encode_stringlabel_size, Labels};
 use crate::matcher::{LabelMatcher, MatchType};
 use crate::postings::{
-    contains_all, intersect_any, merge_iters, merge_postings, BigEndianPostings, ContextCheck,
-    EmptyPostingsIter, ErrPostingsIter, ListPostings, PostingsCloner, PostingsError, PostingsIter,
-    PostingsSource, CHECK_CONTEXT_EVERY_N_ITERATIONS,
+    contains_all, intersect_any, merge_postings, merge_typed_iters, BigEndianPostings,
+    ContextCheck, EmptyPostingsIter, ErrPostingsIter, ListPostings, NoopContext, PostingsCloner,
+    PostingsError, PostingsIter, PostingsSource, SlicePostings, CHECK_CONTEXT_EVERY_N_ITERATIONS,
 };
 
 pub const MAGIC_INDEX: u32 = 0xBAAA_D700;
@@ -1966,12 +1966,14 @@ impl IndexReader {
         Ok(names)
     }
 
-    fn decode_postings_iter_at(&self, postings_off: u64) -> Result<BigEndianPostings, IndexError> {
+    fn decode_postings_iter_at(
+        &self,
+        postings_off: u64,
+    ) -> Result<SlicePostings<'_, [u8; 4]>, IndexError> {
         let off = usize::try_from(postings_off)
             .map_err(|_| IndexError::Encoding(EncodingError::InvalidSize))?;
         let payload = checked_decbuf_at(&self.mmap, off)?;
-        let (_, bep) = decode_postings_raw(payload)?;
-        Ok(bep)
+        Ok(SlicePostings::new(postings_be_refs(payload)?))
     }
 
     /// Streaming postings iterator for `name` and `values`.
@@ -1979,18 +1981,18 @@ impl IndexReader {
         &self,
         name: &str,
         values: &[&str],
-    ) -> Result<Box<dyn PostingsIter>, IndexError> {
+    ) -> Result<Box<dyn PostingsIter + '_>, IndexError> {
         if self.version == INDEX_FORMAT_V1 {
             let Some(vals) = self.postings_v1.get(name) else {
                 return Ok(Box::new(EmptyPostingsIter));
             };
-            let mut its: Vec<Box<dyn PostingsIter>> = Vec::with_capacity(values.len());
+            let mut its: Vec<SlicePostings<'_, [u8; 4]>> = Vec::with_capacity(values.len());
             for &v in values {
                 if let Some(&off) = vals.get(v) {
-                    its.push(Box::new(self.decode_postings_iter_at(off)?));
+                    its.push(self.decode_postings_iter_at(off)?);
                 }
             }
-            return Ok(merge_iters(its));
+            return Ok(merge_typed_iters(its));
         }
         let Some(entries) = self.postings_entries(name) else {
             return Ok(Box::new(EmptyPostingsIter));
@@ -2006,7 +2008,7 @@ impl IndexReader {
         while vi < sorted_vals.len() && sorted_vals[vi] < first_val {
             vi += 1;
         }
-        let mut its: Vec<Box<dyn PostingsIter>> = Vec::with_capacity(sorted_vals.len());
+        let mut its: Vec<SlicePostings<'_, [u8; 4]>> = Vec::with_capacity(sorted_vals.len());
         while vi < sorted_vals.len() {
             let prev_vi = vi;
             let target = sorted_vals[vi];
@@ -2023,7 +2025,7 @@ impl IndexReader {
             self.traverse_posting_offsets(entries[idx].table_rel_off, |val, postings_off| {
                 while vi < sorted_vals.len() && val >= sorted_vals[vi] {
                     if val == sorted_vals[vi] {
-                        its.push(Box::new(self.decode_postings_iter_at(postings_off)?));
+                        its.push(self.decode_postings_iter_at(postings_off)?);
                     }
                     vi += 1;
                 }
@@ -2043,7 +2045,7 @@ impl IndexReader {
                 )));
             }
         }
-        Ok(merge_iters(its))
+        Ok(merge_typed_iters(its))
     }
 
     fn traverse_posting_offsets_ctx<F>(
@@ -2106,12 +2108,12 @@ impl IndexReader {
         ctx: &dyn ContextCheck,
         name: &str,
         pred: &mut dyn FnMut(&str) -> bool,
-    ) -> Box<dyn PostingsIter> {
+    ) -> Box<dyn PostingsIter + '_> {
         if self.version == INDEX_FORMAT_V1 {
             let Some(vals) = self.postings_v1.get(name) else {
                 return Box::new(EmptyPostingsIter);
             };
-            let mut its: Vec<Box<dyn PostingsIter>> = Vec::new();
+            let mut its: Vec<SlicePostings<'_, [u8; 4]>> = Vec::new();
             for (count, (val, &off)) in (1usize..).zip(vals.iter()) {
                 if count.is_multiple_of(CHECK_CONTEXT_EVERY_N_ITERATIONS) {
                     if let Some(msg) = ctx.err() {
@@ -2122,13 +2124,13 @@ impl IndexReader {
                     continue;
                 }
                 match self.decode_postings_iter_at(off) {
-                    Ok(p) => its.push(Box::new(p)),
+                    Ok(p) => its.push(p),
                     Err(e) => {
                         return Box::new(ErrPostingsIter::new(PostingsError::Index(e.to_string())))
                     }
                 }
             }
-            return merge_iters(its);
+            return merge_typed_iters(its);
         }
 
         let Some(entries) = self.postings_entries(name) else {
@@ -2138,16 +2140,16 @@ impl IndexReader {
             return Box::new(EmptyPostingsIter);
         };
         let last_val = self.mmap_str(last.val_off, last.val_len);
-        let mut its: Vec<Box<dyn PostingsIter>> = Vec::new();
+        let mut its: Vec<SlicePostings<'_, [u8; 4]>> = Vec::new();
         let res =
             self.traverse_posting_offsets_ctx(ctx, first.table_rel_off, |val, postings_off| {
                 if pred(val) {
-                    its.push(Box::new(self.decode_postings_iter_at(postings_off)?));
+                    its.push(self.decode_postings_iter_at(postings_off)?);
                 }
                 Ok(val != last_val)
             });
         match res {
-            Ok(()) => merge_iters(its),
+            Ok(()) => merge_typed_iters(its),
             Err(IndexError::ContextCanceled(msg)) => {
                 Box::new(ErrPostingsIter::new(PostingsError::ContextCanceled(msg)))
             }
@@ -2156,7 +2158,7 @@ impl IndexReader {
     }
 
     /// Streaming `PostingsForAllLabelValues`, matching Go `index.Reader.PostingsForAllLabelValues`.
-    pub fn postings_for_all_values_iter(&self, name: &str) -> Box<dyn PostingsIter> {
+    pub fn postings_for_all_values_iter(&self, name: &str) -> Box<dyn PostingsIter + '_> {
         self.postings_for_label_matching_iter_ctx(&crate::postings::NoopContext, name, &mut |_| {
             true
         })
@@ -2301,6 +2303,40 @@ impl PostingsSource for IndexReader {
         self.postings_for_label_matching(name, pred)
             .map_err(|e| PostingsError::Index(e.to_string()))
     }
+
+    fn iter_postings_for<'a>(
+        &'a self,
+        name: &str,
+        values: &[&str],
+    ) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
+        self.postings_iter(name, values)
+            .map_err(|e| PostingsError::Index(e.to_string()))
+    }
+
+    fn iter_postings_for_all_values<'a>(
+        &'a self,
+        name: &str,
+    ) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
+        ok_iter(self.postings_for_all_values_iter(name))
+    }
+
+    fn iter_postings_for_label_matching<'a>(
+        &'a self,
+        name: &str,
+        pred: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
+        ok_iter(self.postings_for_label_matching_iter_ctx(&NoopContext, name, pred))
+    }
+}
+
+/// Surfaces the error of a freshly created iterator, like `return it, it.Err()` in Go.
+fn ok_iter<'a>(
+    it: Box<dyn PostingsIter + 'a>,
+) -> Result<Box<dyn PostingsIter + 'a>, PostingsError> {
+    match it.err() {
+        Some(e) => Err(e.clone_for_iter()),
+        None => Ok(it),
+    }
 }
 
 /// Zero-copy iterator over an index symbol table.
@@ -2352,6 +2388,15 @@ fn checked_decbuf_at(buf: &[u8], off: usize) -> Result<&[u8], IndexError> {
 
 /// Decodes a raw big-endian postings payload, matching Go `index.DecodePostingsRaw`.
 pub fn decode_postings_raw(buf: &[u8]) -> Result<(usize, BigEndianPostings), IndexError> {
+    let refs = postings_be_refs(buf)?;
+    Ok((
+        refs.len(),
+        BigEndianPostings::from_slice(refs.as_flattened()),
+    ))
+}
+
+/// Validates an encoded postings list and returns its big-endian series refs.
+fn postings_be_refs(buf: &[u8]) -> Result<&[[u8; 4]], IndexError> {
     let mut dec = Decbuf::new(buf);
     let n = dec.be32()? as usize;
     let expected_len = 4usize
@@ -2363,7 +2408,7 @@ pub fn decode_postings_raw(buf: &[u8]) -> Result<(usize, BigEndianPostings), Ind
             dec.len()
         )));
     }
-    Ok((n, BigEndianPostings::from_slice(dec.remaining())))
+    Ok(buf[4..].as_chunks().0)
 }
 
 /// Prometheus `index.Symbols` view over an index symbol table section.
