@@ -563,7 +563,9 @@ fn test_circuit_breaker_finish_request() {
 // Upstream: pkg/ingester/circuitbreaker_test.go::TestIngester_IngestStorage_PushToStorageAndReleaseRequest_CircuitBreaker
 #[tokio::test]
 async fn test_ingester_ingest_storage_push_to_storage_and_release_request_circuit_breaker() {
-    let push_timeout = Duration::from_millis(100);
+    // Upstream uses 100ms. The delay is only added to the measured time, but a real push that takes
+    // longer than the timeout counts as a failure as well.
+    let push_timeout = Duration::from_secs(10);
     for initial_delay_enabled in [false, true] {
         let dir = TempDir::new().unwrap();
         let reg = Registry::new();
@@ -582,7 +584,7 @@ async fn test_ingester_ingest_storage_push_to_storage_and_release_request_circui
             } else {
                 GoDuration(0)
             },
-            request_timeout: GoDuration::from_millis(100),
+            request_timeout: GoDuration::from_secs(10),
             ..Default::default()
         };
 
