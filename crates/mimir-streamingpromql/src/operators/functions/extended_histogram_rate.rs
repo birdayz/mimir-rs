@@ -88,7 +88,11 @@ fn pick_or_interpolate_right(
             emit,
         );
     }
-    Ok(last_point.h.as_deref().cloned().unwrap_or_default())
+    Ok(last_point
+        .h
+        .as_deref()
+        .map(FloatHistogram::copy)
+        .unwrap_or_default())
 }
 
 pub fn add_histogram_with_annotations(
@@ -195,7 +199,7 @@ pub fn correct_for_counter_resets_histogram(
         if let Some(existing) = correction {
             add_histogram_with_annotations(existing, h, emit)
         } else {
-            *correction = Some(h.clone());
+            *correction = Some(h.copy());
             Ok(true)
         }
     };

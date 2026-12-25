@@ -357,7 +357,11 @@ pub fn sum_histograms(
     if all.is_empty() {
         return Ok(None);
     }
-    let mut sum = all[0].h.as_deref().cloned().unwrap_or_default();
+    let mut sum = all[0]
+        .h
+        .as_deref()
+        .map(FloatHistogram::copy)
+        .unwrap_or_default();
     all.remove(0);
     let mut compensation: Option<FloatHistogram> = None;
     let mut counter_reset_seen = sum.counter_reset_hint == CounterResetHint::CounterReset;
@@ -419,7 +423,11 @@ pub fn kahan_sum_histograms(
     emit: &EmitAnnotation,
 ) -> Result<(FloatHistogram, Option<FloatHistogram>), mimir_tsdb::chunkenc::HistogramValidationError>
 {
-    let mut sum = head[0].h.as_deref().cloned().unwrap_or_default();
+    let mut sum = head[0]
+        .h
+        .as_deref()
+        .map(FloatHistogram::copy)
+        .unwrap_or_default();
     let mut counter_reset_seen = false;
     let mut not_counter_reset_seen = false;
     let mut reconciled_seen = false;
@@ -454,7 +462,11 @@ pub fn kahan_avg_histograms(
     emit: &EmitAnnotation,
 ) -> Result<(FloatHistogram, Option<FloatHistogram>), mimir_tsdb::chunkenc::HistogramValidationError>
 {
-    let mut avg_so_far = head[0].h.as_deref().cloned().unwrap_or_default();
+    let mut avg_so_far = head[0]
+        .h
+        .as_deref()
+        .map(FloatHistogram::copy)
+        .unwrap_or_default();
     let mut count = 1.0;
     let mut counter_reset_seen = false;
     let mut not_counter_reset_seen = false;
@@ -574,7 +586,11 @@ fn avg_histograms(
     if all.is_empty() {
         return Ok(None);
     }
-    let mut avg = all[0].h.as_deref().cloned().unwrap_or_default();
+    let mut avg = all[0]
+        .h
+        .as_deref()
+        .map(FloatHistogram::copy)
+        .unwrap_or_default();
     let mut count = 1.0;
     let mut counter_reset_seen = avg.counter_reset_hint == CounterResetHint::CounterReset;
     let mut not_counter_reset_seen = avg.counter_reset_hint == CounterResetHint::NotCounterReset;
@@ -1024,7 +1040,7 @@ fn histogram_irate_idelta(
 ) -> Result<RangeVectorStepResult, Error> {
     let last_h = last.h.as_deref().cloned().unwrap_or_default();
     let second_h = second.h.as_deref().cloned().unwrap_or_default();
-    let mut result = last_h.clone();
+    let mut result = last_h.copy();
     if is_rate
         && (last_h.counter_reset_hint == CounterResetHint::GaugeType
             || second_h.counter_reset_hint == CounterResetHint::GaugeType)

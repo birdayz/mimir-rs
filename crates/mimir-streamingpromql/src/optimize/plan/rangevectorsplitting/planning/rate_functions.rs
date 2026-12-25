@@ -126,7 +126,11 @@ fn rate_generate_histogram(
     emit: &EmitAnnotation,
 ) -> Result<RateIntermediate, Error> {
     let first_point = &h_head[0];
-    let first_h = first_point.h.as_deref().cloned().unwrap_or_default();
+    let first_h = first_point
+        .h
+        .as_deref()
+        .map(FloatHistogram::copy)
+        .unwrap_or_default();
 
     if h_count == 1 {
         if first_h.counter_reset_hint == CounterResetHint::GaugeType {
@@ -157,7 +161,11 @@ fn rate_generate_histogram(
         }
         Err(err) => return Err(err),
     };
-    let last_h = last_point.h.as_deref().cloned().unwrap_or_default();
+    let last_h = last_point
+        .h
+        .as_deref()
+        .map(FloatHistogram::copy)
+        .unwrap_or_default();
     Ok(RateIntermediate {
         first_histogram: Some(original_first_hist_proto),
         last_histogram: Some(to_histogram_proto(&last_h)),
@@ -373,4 +381,30 @@ fn rate_combine_histogram(
         total_count,
         fp_hist_count_before_reset,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::functions::emit_annotation_noop;
+    use super::*;
+
+    #[test]
+    fn pieces_drop_the_zero_bucket_of_custom_bucket_histograms_like_go() {
+        let points = [0, 60_000].map(|t| {
+            let h = FloatHistogram {
+                schema: -53,
+                zero_count: f64::NAN,
+                custom_values: vec![1.0],
+                ..Default::default()
+            };
+            HPoint::new(t, Some(Arc::new(h)))
+        });
+        for n in 1..=2 {
+            let piece = rate_generate_histogram(&points[..n], &[], n, &emit_annotation_noop)
+                .expect("generate");
+            for h in [piece.first_histogram, piece.last_histogram] {
+                assert_eq!(hist(&h).expect("histogram").zero_count, 0.0);
+            }
+        }
+    }
 }
