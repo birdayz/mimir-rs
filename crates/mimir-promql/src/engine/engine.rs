@@ -3137,15 +3137,18 @@ impl Evaluator {
                                 HistogramOperation::Aggregation,
                             ));
                         }
+                        let mut kahan_c = group.histogram_kahan_c.take();
                         let mut h = if group.histogram_incremental_mean {
                             group.histogram_mean.take().unwrap_or_default()
                         } else {
                             let mut h = group.histogram.take().unwrap_or_default();
                             h.div(group.float_count as f64);
+                            if let Some(kc) = &mut kahan_c {
+                                kc.div(group.float_count as f64);
+                            }
                             h
                         };
-                        if let Some(mut kc) = group.histogram_kahan_c.take() {
-                            kc.div(group.float_count as f64);
+                        if let Some(kc) = kahan_c {
                             let _ = h.add(&kc);
                         }
                         h.compact(0);
@@ -5683,6 +5686,11 @@ fn matrix_iter_slice(
                     }
                 }
             }
+        }
+        // Like BufferedSeriesIterator.Seek in Go, stop at a sample at the end of the window. Reading
+        // on would skip the seek over a gap before the next window.
+        if it.at_t() >= maxt {
+            break;
         }
         kind = it.next();
     }
