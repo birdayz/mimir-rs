@@ -486,6 +486,10 @@ impl ChunkIterator for ForwardChunkIterator<'_> {
         self.current.clone().unwrap_or_default()
     }
 
+    fn at_t(&self) -> i64 {
+        self.current.as_ref().map_or(0, |sample| sample.t)
+    }
+
     fn at_float_histogram(&self) -> Option<FloatHistogram> {
         self.current.as_ref().and_then(|sample| sample.fh.clone())
     }
