@@ -3277,7 +3277,7 @@ fn utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
 
 pub(crate) fn format_rfc3339(ms: i64) -> String {
     let (year, month, day, hour, minute, second, _) = utc_parts(ms);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

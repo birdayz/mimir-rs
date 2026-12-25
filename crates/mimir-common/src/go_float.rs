@@ -18,6 +18,27 @@ pub fn shortest_exp(v: f64) -> String {
     s
 }
 
+/// Go `strconv.FormatFloat(v, 'g', digits, 64)` for at least one digit.
+pub fn general(v: f64, digits: usize) -> String {
+    if !v.is_finite() {
+        return crate::logging::go_format_float_v(v);
+    }
+    let s = format!("{:.*e}", digits - 1, v);
+    let Some((mantissa, exp)) = s.split_once('e') else {
+        return s;
+    };
+    let mantissa = if mantissa.contains('.') {
+        mantissa.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        mantissa
+    };
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if exp < -4 || exp >= digits as i32 {
+        return format!("{mantissa}e{exp:+03}");
+    }
+    s.parse::<f64>().map_or(s, |rounded| rounded.to_string())
+}
+
 fn round_tie_to_even(s: &mut String, v: f64) {
     let mantissa_len = s.find('e').unwrap_or(s.len());
     let mantissa = &s.as_bytes()[..mantissa_len];
@@ -68,6 +89,23 @@ mod tests {
         assert_eq!(shortest(-v), "-101390447851464.12");
         assert_eq!(shortest(v + 0.25), "101390447851464.38");
         assert_eq!(shortest_exp(v), "1.0139044785146412e14");
+    }
+
+    #[test]
+    fn general_matches_go() {
+        for (v, want) in [
+            (0.0, "0"),
+            (5.0, "5"),
+            (10.0, "10"),
+            (67.0, "67"),
+            (99.9, "1e+02"),
+            (100.0, "1e+02"),
+            (136.0, "1.4e+02"),
+            (0.123, "0.12"),
+            (0.0000123, "1.2e-05"),
+        ] {
+            assert_eq!(general(v, 2), want);
+        }
     }
 
     #[test]

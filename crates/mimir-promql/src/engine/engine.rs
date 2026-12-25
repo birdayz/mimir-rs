@@ -2741,13 +2741,13 @@ impl Evaluator {
                 if fp.min_value <= MIN_INT64_F64 {
                     return Err(EngineError::InvalidQuery(format!(
                         "Scalar value {} underflows int64",
-                        super::value::format_go_float(fp.min_value)
+                        mimir_common::logging::go_format_float_v(fp.min_value)
                     )));
                 }
                 if fp.max_value >= MAX_INT64_F64 {
                     return Err(EngineError::InvalidQuery(format!(
                         "Scalar value {} overflows int64",
-                        super::value::format_go_float(fp.max_value)
+                        mimir_common::logging::go_format_float_v(fp.max_value)
                     )));
                 }
             }
@@ -3437,6 +3437,7 @@ impl Evaluator {
             let original_num_samples = self.current_samples;
             let mut temp_num_samples = self.current_samples;
             let mut out = SeriesAndTimestamps::default();
+            let mut call_annotations = annotations::CallAnnotations::default();
             let mut ts = self.start_timestamp;
             while ts <= self.end_timestamp {
                 self.check_context()?;
@@ -3453,7 +3454,7 @@ impl Evaluator {
                     step_vecs.push(self.gather_accounted(v, ts)?);
                 }
                 let (result, annos) = call(&step_vecs, &[], &c.args, &mut enh);
-                warnings.merge(&annos);
+                call_annotations.merge_step(&annos, &mut warnings);
                 self.account_result_samples(total_samples(&result), &mut temp_num_samples)?;
                 self.append_step_result(ts, result, &mut out)?;
                 ts += self.interval.max(1);

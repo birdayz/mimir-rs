@@ -4,8 +4,11 @@
 //! Go map keyed by err.Error(). Warning/info classification and position
 //! rendering follow upstream so test-suite expectations stay byte-identical.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+use mimir_common::go_float;
+use mimir_common::logging::go_format_float_v;
 
 use crate::posrange::PositionRange;
 
@@ -137,9 +140,9 @@ impl Annotation {
                 let end = crate::engine::functions::format_rfc3339(*max_ts);
                 format!(
                     "{message}, from buckets {} to {}, with a max diff of {}, over {} samples from {} to {} ({pos_text})",
-                    format_go_g(*min_bucket),
-                    format_go_g(*max_bucket),
-                    format_go_g_fixed(*max_diff),
+                    go_format_float_v(*min_bucket),
+                    go_format_float_v(*max_bucket),
+                    go_float::general(*max_diff, 2),
                     count + 1,
                     start,
                     end
@@ -235,35 +238,37 @@ impl fmt::Display for Annotation {
     }
 }
 
-fn format_go_g(v: f64) -> String {
-    format_go_g_prec(v, -1)
-}
-
-fn format_go_g_fixed(v: f64) -> String {
-    format!("{v:.2}")
-}
-
-fn format_go_g_prec(v: f64, prec: i32) -> String {
-    if v.is_nan() {
-        return "NaN".to_string();
-    }
-    if v.is_infinite() {
-        return if v.is_sign_negative() {
-            "-Inf".to_string()
-        } else {
-            "+Inf".to_string()
-        };
-    }
-    let _ = prec;
-    if v == v.trunc() && v.abs() < 1e21 {
-        return format!("{v:.0}");
-    }
-    format!("{v}")
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Annotations {
     items: BTreeMap<String, Annotation>,
+}
+
+/// The annotations that a function call without a range vector argument collects over all steps.
+///
+/// In Go (`eval` of `parser.Call` and `rangeEval`) the call returns all of them again at each step,
+/// and `rangeEval` merges them into its own map. That map already holds the same pointers, so an
+/// annotation with a count is merged into itself.
+#[derive(Default)]
+pub(super) struct CallAnnotations {
+    all: Annotations,
+    shared: BTreeSet<String>,
+}
+
+impl CallAnnotations {
+    pub(super) fn merge_step(&mut self, step: &Annotations, range_eval: &mut Annotations) {
+        self.all.merge(step);
+        for (key, annotation) in &mut self.all.items {
+            if self.shared.contains(key) {
+                annotation.merge(&annotation.clone());
+                range_eval.items.insert(key.clone(), annotation.clone());
+            } else if let Some(existing) = range_eval.items.get_mut(key) {
+                existing.merge(annotation);
+            } else {
+                self.shared.insert(key.clone());
+                range_eval.items.insert(key.clone(), annotation.clone());
+            }
+        }
+    }
 }
 
 impl Annotations {
@@ -378,7 +383,7 @@ pub fn invalid_quantile_warning(q: f64, pos: PositionRange) -> Annotation {
         AnnotationKind::Warning,
         format!(
             "{PROMQL_WARNING}: quantile value should be between 0 and 1, got {}",
-            format_go_g(q)
+            go_format_float_v(q)
         ),
         pos,
     )
@@ -389,8 +394,8 @@ pub fn invalid_ratio_warning(q: f64, to: f64, pos: PositionRange) -> Annotation 
         AnnotationKind::Warning,
         format!(
             "{PROMQL_WARNING}: ratio value should be between -1 and 1, got {}, capping to {}",
-            format_go_g(q),
-            format_go_g(to)
+            go_format_float_v(q),
+            go_format_float_v(to)
         ),
         pos,
     )
@@ -663,7 +668,7 @@ pub fn invalid_integral_strategy_warning(strategy: f64, pos: PositionRange) -> A
         AnnotationKind::Warning,
         format!(
             "{PROMQL_WARNING}: strategy should be 0, 1, or 2 (default), using 2, got {}",
-            format_go_g(strategy)
+            go_format_float_v(strategy)
         ),
         pos,
     )
