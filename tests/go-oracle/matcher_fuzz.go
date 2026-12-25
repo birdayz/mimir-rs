@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math/rand"
 	"regexp"
+	stdsyntax "regexp/syntax"
 	"slices"
 	"strings"
 	"unicode"
@@ -192,11 +193,14 @@ func cmdRegexFuzzCheck(input []byte) (*regexFuzzOut, error) {
 			continue
 		}
 		std, stdErr := regexp.Compile("^(?s:" + p + ")$")
-		if parsed, err := syntax.Parse(p, syntax.Perl|syntax.DotNL); err == nil {
-			if stdErr != nil {
-				// An unterminated \Q quotes the closing parenthesis too.
+		if stdErr != nil {
+			// An unterminated \Q quotes the closing parenthesis too. The standard parser is needed
+			// here: the one of grafana/regexp drops (?i) where it factors K(?i).|K\s into K(?i:.|\s).
+			if parsed, err := stdsyntax.Parse(p, stdsyntax.Perl|stdsyntax.DotNL); err == nil {
 				std, stdErr = regexp.Compile("^(?s:" + parsed.String() + ")$")
 			}
+		}
+		if parsed, err := syntax.Parse(p, syntax.Perl|syntax.DotNL); err == nil {
 			for n := 0; n < in.Samples; n++ {
 				var b strings.Builder
 				sampleRegex(rnd, parsed, &b)

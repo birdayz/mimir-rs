@@ -7,21 +7,35 @@
 /// ephemeral range (`32768..60999`) so outgoing client connections of this or any other
 /// process cannot steal the port between the probe and the server's own bind, which a
 /// `bind("127.0.0.1:0")`-then-drop probe is prone to.
+///
+/// Other test processes cannot get the same port: this process keeps a lock file for it until it
+/// exits.
 pub fn free_test_port() -> u16 {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
 
     const LOW: u32 = 15_000;
     const SPAN: u32 = 17_000;
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    static LOCKS: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
 
+    let lock_dir = std::env::temp_dir().join("mimir-test-ports");
+    std::fs::create_dir_all(&lock_dir).expect("creating the port lock directory");
     let offset = (std::process::id().wrapping_mul(997)) % SPAN;
     for _ in 0..SPAN {
         let port = (LOW + (offset + NEXT.fetch_add(1, Ordering::Relaxed)) % SPAN) as u16;
+        let lock = std::fs::File::create(lock_dir.join(port.to_string()));
+        let lock = lock.expect("creating a port lock file");
+        // Before the probe, whose own binds would make the server of the port's owner fail.
+        if lock.try_lock().is_err() {
+            continue;
+        }
         let free = TcpListener::bind(("127.0.0.1", port)).is_ok()
             && TcpListener::bind(("0.0.0.0", port)).is_ok()
             && TcpListener::bind(("::", port)).is_ok();
         if free {
+            LOCKS.lock().expect("port locks").push(lock);
             return port;
         }
     }

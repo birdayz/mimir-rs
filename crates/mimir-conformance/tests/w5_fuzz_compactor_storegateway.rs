@@ -1121,10 +1121,19 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
+/// The entries of a tenant's bucket directory, which does not exist if none of its planned blocks
+/// had samples.
+fn tenant_dir_entries(root_dir: &Path, tenant: &str) -> Vec<std::fs::DirEntry> {
+    match std::fs::read_dir(root_dir.join(tenant)) {
+        Ok(entries) => entries.map(|e| e.unwrap()).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("reading the bucket of {tenant}: {e}"),
+    }
+}
+
 fn tenant_block_ids(root_dir: &Path, tenant: &str) -> BTreeSet<Ulid> {
     let mut out = BTreeSet::new();
-    for e in std::fs::read_dir(root_dir.join(tenant)).unwrap() {
-        let e = e.unwrap();
+    for e in tenant_dir_entries(root_dir, tenant) {
         if let Ok(id) = Ulid::from_string(&e.file_name().to_string_lossy()) {
             if e.path().join("meta.json").exists() {
                 out.insert(id);
@@ -1136,8 +1145,7 @@ fn tenant_block_ids(root_dir: &Path, tenant: &str) -> BTreeSet<Ulid> {
 
 fn marked_ids(root_dir: &Path, tenant: &str, mark: &str) -> BTreeSet<Ulid> {
     let mut out = BTreeSet::new();
-    for e in std::fs::read_dir(root_dir.join(tenant)).unwrap() {
-        let e = e.unwrap();
+    for e in tenant_dir_entries(root_dir, tenant) {
         if let Ok(id) = Ulid::from_string(&e.file_name().to_string_lossy()) {
             if e.path().join(mark).exists() {
                 out.insert(id);
@@ -1397,9 +1405,15 @@ fn tenant_state(h: &Harness, tenant: &str) -> TenantState {
 async fn check_bucket_index(h: &Harness, tenant: &str, label: &str) {
     let all = tenant_block_ids(&h.root_dir, tenant);
     let marked = marked_ids(&h.root_dir, tenant, "deletion-mark.json");
-    let idx = read_index(&h.root, tenant)
-        .await
-        .unwrap_or_else(|e| panic!("{label}: read bucket index of {tenant}: {e}"));
+    let idx = read_index(&h.root, tenant).await;
+    if !h.root_dir.join(tenant).exists() {
+        assert!(
+            idx.is_err(),
+            "{label}: {tenant} has a bucket index but no bucket directory"
+        );
+        return;
+    }
+    let idx = idx.unwrap_or_else(|e| panic!("{label}: read bucket index of {tenant}: {e}"));
     let idx_blocks: BTreeSet<Ulid> = idx.blocks.iter().map(|b| b.id).collect();
     let idx_marks: BTreeSet<Ulid> = idx.block_deletion_marks.iter().map(|m| m.id).collect();
     assert_eq!(
