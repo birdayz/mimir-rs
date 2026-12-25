@@ -553,8 +553,10 @@ impl RuleQueryable for ClassicRuleQueryable {
                 timestamp_ms,
             )
             .map_err(|e| e.to_string())?;
-        let result =
-            mimir_proto::client::streaming::with_unlimited_memory_tracker(async { q.exec() }).await;
+        let result = mimir_proto::client::streaming::with_unlimited_memory_tracker(async {
+            catch_panic(|| q.exec())
+        })
+        .await?;
         if let Some(error) = result.error {
             return Err(error.to_string());
         }
@@ -605,8 +607,10 @@ impl RuleQueryable for ClassicRuleQueryable {
                 timestamp_ms,
             )
             .map_err(|e| e.to_string())?;
-        let result =
-            mimir_proto::client::streaming::with_unlimited_memory_tracker(async { q.exec() }).await;
+        let result = mimir_proto::client::streaming::with_unlimited_memory_tracker(async {
+            catch_panic(|| q.exec())
+        })
+        .await?;
         if let Some(error) = result.error {
             return Err(error.to_string());
         }
@@ -645,6 +649,20 @@ impl RuleQueryable for ClassicRuleQueryable {
     }
 }
 
+/// Go's handleEvaluationPanic (pkg/streamingpromql/evaluator.go) lets a panic end the process. Here
+/// it would only end the task of the rule group, which would then start over from the state before
+/// this evaluation, so that no alert after or before the rule could ever fire. Fail the rule instead.
+fn catch_panic<T>(exec: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(exec)).map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        format!("panic during query evaluation: {message}")
+    })
+}
+
 pub struct StreamingRuleQueryable {
     engine: Arc<mimir_streamingpromql::Engine>,
     storage: Arc<dyn mimir_streamingpromql::operators::selectors::Storage>,
@@ -681,8 +699,10 @@ impl RuleQueryable for StreamingRuleQueryable {
             .engine
             .new_instant_query(Arc::clone(&self.storage), query, timestamp_ms)
             .map_err(|e| e.to_string())?;
-        let result =
-            mimir_proto::client::streaming::with_unlimited_memory_tracker(async { q.exec() }).await;
+        let result = mimir_proto::client::streaming::with_unlimited_memory_tracker(async {
+            catch_panic(|| q.exec())
+        })
+        .await?;
         if let Some(error) = result.error {
             return Err(error);
         }
@@ -727,8 +747,10 @@ impl RuleQueryable for StreamingRuleQueryable {
             .engine
             .new_instant_query(Arc::clone(&self.storage), query, timestamp_ms)
             .map_err(|e| e.to_string())?;
-        let result =
-            mimir_proto::client::streaming::with_unlimited_memory_tracker(async { q.exec() }).await;
+        let result = mimir_proto::client::streaming::with_unlimited_memory_tracker(async {
+            catch_panic(|| q.exec())
+        })
+        .await?;
         q.close();
         if let Some(error) = result.error {
             return Err(error);
