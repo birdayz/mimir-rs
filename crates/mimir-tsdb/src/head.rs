@@ -4537,6 +4537,32 @@ impl Drop for HeadReadGuard {
     }
 }
 
+/// Drops the groups of overlapping chunks that lie outside `[mint, maxt]`. Like Go, which filters the
+/// composites of `getOOOSeriesChunks`, it keeps a chunk outside the range that overlaps one inside.
+fn drop_groups_outside(chks: &mut Vec<ChunkMeta>, mint: i64, maxt: i64) {
+    if chks
+        .iter()
+        .all(|c| c.min_time <= maxt && mint <= c.max_time)
+    {
+        return;
+    }
+    let mut ranges: Vec<(i64, i64)> = chks.iter().map(|c| (c.min_time, c.max_time)).collect();
+    ranges.sort_unstable();
+    let mut groups: Vec<(i64, i64)> = Vec::new();
+    for (lo, hi) in ranges {
+        match groups.last_mut() {
+            Some(g) if lo <= g.1 => g.1 = g.1.max(hi),
+            _ => groups.push((lo, hi)),
+        }
+    }
+    groups.retain(|&(lo, hi)| lo <= maxt && mint <= hi);
+    chks.retain(|c| {
+        groups
+            .iter()
+            .any(|&(lo, hi)| lo <= c.min_time && c.max_time <= hi)
+    });
+}
+
 impl Head {
     /// Opens (or initializes) a [`Head`] in `dir`, replaying `chunks_head`, `wal`, and `wbl`.
     pub fn open(
@@ -12538,14 +12564,12 @@ impl Head {
                                 use_xor2,
                                 use_hist_st,
                             )? {
-                                if cc.min_time <= maxt && mint <= cc.max_time {
-                                    ooo_head_chks.push(ChunkMeta {
-                                        ref_id: head_ref,
-                                        min_time: cc.min_time,
-                                        max_time: cc.max_time,
-                                        chunk: Some(cc.chunk),
-                                    });
-                                }
+                                ooo_head_chks.push(ChunkMeta {
+                                    ref_id: head_ref,
+                                    min_time: cc.min_time,
+                                    max_time: cc.max_time,
+                                    chunk: Some(cc.chunk),
+                                });
                             }
                         }
                     }
@@ -12557,6 +12581,7 @@ impl Head {
             if mmapped_in_order.is_empty() && mmapped_ooo.is_empty() {
                 let mut chks = head_chks;
                 chks.extend(ooo_head_chks);
+                drop_groups_outside(&mut chks, mint, maxt);
                 if chks.is_empty() {
                     return Ok(None);
                 }
@@ -12652,6 +12677,7 @@ impl Head {
                 }
             }
             chks.extend(ooo_head_chks);
+            drop_groups_outside(&mut chks, mint, maxt);
 
             if chks.is_empty() {
                 return Ok(None);
@@ -22221,6 +22247,36 @@ mod tests {
         let after = head.symbols.read().generation();
         assert!(after >= before + 10, "renumbered {} times", after - before);
         head.close().unwrap();
+    }
+
+    #[test]
+    fn chunks_outside_the_range_are_kept_only_if_they_overlap_one_inside() {
+        let run = |ranges: &[(i64, i64)], mint, maxt| {
+            let mut chks: Vec<ChunkMeta> = ranges
+                .iter()
+                .map(|&(min_time, max_time)| ChunkMeta {
+                    ref_id: 0,
+                    min_time,
+                    max_time,
+                    chunk: None,
+                })
+                .collect();
+            drop_groups_outside(&mut chks, mint, maxt);
+            chks.iter()
+                .map(|c| (c.min_time, c.max_time))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&[(10, 20), (30, 40)], 0, 25), [(10, 20)]);
+        assert_eq!(
+            run(&[(10, 50), (30, 40), (60, 70)], 0, 25),
+            [(10, 50), (30, 40)]
+        );
+        assert_eq!(
+            run(&[(45, 60), (10, 30), (28, 46)], 0, 12),
+            [(45, 60), (10, 30), (28, 46)]
+        );
+        assert_eq!(run(&[(1, 5), (30, 40)], 10, 20), []);
+        assert_eq!(run(&[(1, 10), (10, 20)], 15, 20), [(1, 10), (10, 20)]);
     }
 
     #[test]
