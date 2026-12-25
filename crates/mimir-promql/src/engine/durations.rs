@@ -109,7 +109,7 @@ impl DurationVisitor {
         }
         // Upstream compares against math.MaxInt64/1e9 before converting to
         // time.Duration through milliseconds.
-        const LIMIT_SECONDS: f64 = 9_223_372_036.0;
+        const LIMIT_SECONDS: f64 = 9_223_372_036.854_776;
         if duration > LIMIT_SECONDS || duration < -LIMIT_SECONDS {
             return Err(format!(
                 "{}:{}: duration is out of range",

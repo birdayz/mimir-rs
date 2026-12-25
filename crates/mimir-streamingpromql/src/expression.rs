@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use mimir_promql::engine::durations::DurationVisitor;
 use mimir_promql::lex::ItemType as LexItemType;
 use mimir_promql::posrange::PositionRange;
 use mimir_promql::{Expr, ItemType, ValueType, VectorMatchCardinality, VectorMatching};
@@ -361,134 +362,6 @@ struct PreprocessResult {
     should_wrap: bool,
 }
 
-fn evaluate_duration_expr(
-    expr: &Expr,
-    step_seconds: f64,
-    range_seconds: f64,
-) -> Result<f64, String> {
-    match expr {
-        Expr::NumberLiteral(n) => Ok(n.val),
-        Expr::Duration(d) => {
-            let lhs = d
-                .lhs
-                .as_deref()
-                .map(|e| evaluate_duration_expr(e, step_seconds, range_seconds))
-                .transpose()?
-                .unwrap_or(0.0);
-            let rhs = d
-                .rhs
-                .as_deref()
-                .map(|e| evaluate_duration_expr(e, step_seconds, range_seconds))
-                .transpose()?
-                .unwrap_or(0.0);
-            match d.op {
-                ItemType::Step => Ok(step_seconds),
-                ItemType::Range => Ok(range_seconds),
-                ItemType::MinOf => Ok(if lhs > rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::MaxOf => Ok(if lhs < rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::Add => Ok(if d.lhs.is_none() { rhs } else { lhs + rhs }),
-                ItemType::Sub => Ok(if d.lhs.is_none() { -rhs } else { lhs - rhs }),
-                ItemType::Mul => Ok(lhs * rhs),
-                ItemType::Div => {
-                    if rhs == 0.0 {
-                        Err("division by zero".to_string())
-                    } else {
-                        Ok(lhs / rhs)
-                    }
-                }
-                ItemType::Mod => {
-                    if rhs == 0.0 {
-                        Err("modulo by zero".to_string())
-                    } else {
-                        Ok(lhs % rhs)
-                    }
-                }
-                ItemType::Pow => Ok(mimir_common::math_util::pow(lhs, rhs)),
-                other => Err(format!("unexpected duration expression operator {other}")),
-            }
-        }
-        _ => Err("unexpected duration expression type".to_string()),
-    }
-}
-
-fn evaluate_duration(
-    expr: &Expr,
-    allowed_negative: bool,
-    step_seconds: f64,
-    range_seconds: f64,
-) -> Result<i64, String> {
-    let duration = evaluate_duration_expr(expr, step_seconds, range_seconds)?;
-    if duration.is_nan() || duration.is_infinite() {
-        return Err("duration is NaN or infinite".to_string());
-    }
-    if duration <= 0.0 && !allowed_negative {
-        return Err("duration must be greater than 0".to_string());
-    }
-    let limit = i64::MAX as f64 / 1e9;
-    if duration > limit || duration < -limit {
-        return Err("duration is out of range".to_string());
-    }
-    Ok((duration * 1000.0) as i64 * 1_000_000)
-}
-
-fn evaluate_duration_expressions(
-    expr: &mut Expr,
-    step_seconds: f64,
-    range_seconds: f64,
-) -> Result<(), String> {
-    match expr {
-        Expr::VectorSelector(v) => {
-            if let Some(offset) = &v.original_offset_expr {
-                v.original_offset_ns =
-                    evaluate_duration(offset, true, step_seconds, range_seconds)?;
-            }
-        }
-        Expr::MatrixSelector(m) => {
-            if let Some(range) = &m.range_expr {
-                m.range_ns = evaluate_duration(range, false, step_seconds, range_seconds)?;
-            }
-            evaluate_duration_expressions(&mut m.vector_selector, step_seconds, range_seconds)?;
-        }
-        Expr::Subquery(s) => {
-            if let Some(offset) = &s.original_offset_expr {
-                s.original_offset_ns =
-                    evaluate_duration(offset, true, step_seconds, range_seconds)?;
-            }
-            if let Some(range) = &s.range_expr {
-                s.range_ns = evaluate_duration(range, false, step_seconds, range_seconds)?;
-            }
-            if let Some(step) = &s.step_expr {
-                s.step_ns = evaluate_duration(step, false, step_seconds, range_seconds)?;
-            }
-            evaluate_duration_expressions(&mut s.expr, step_seconds, range_seconds)?;
-        }
-        Expr::Aggregate(a) => {
-            if let Some(inner) = &mut a.expr {
-                evaluate_duration_expressions(inner, step_seconds, range_seconds)?;
-            }
-            if let Some(param) = &mut a.param {
-                evaluate_duration_expressions(param, step_seconds, range_seconds)?;
-            }
-        }
-        Expr::Binary(b) => {
-            evaluate_duration_expressions(&mut b.lhs, step_seconds, range_seconds)?;
-            evaluate_duration_expressions(&mut b.rhs, step_seconds, range_seconds)?;
-        }
-        Expr::Call(c) => {
-            for arg in &mut c.args.0 {
-                evaluate_duration_expressions(arg, step_seconds, range_seconds)?;
-            }
-        }
-        Expr::Paren(p) => evaluate_duration_expressions(&mut p.expr, step_seconds, range_seconds)?,
-        Expr::Unary(u) => evaluate_duration_expressions(&mut u.expr, step_seconds, range_seconds)?,
-        Expr::StepInvariant(s) => {
-            evaluate_duration_expressions(&mut s.expr, step_seconds, range_seconds)?
-        }
-        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Duration(_) => {}
-    }
-    Ok(())
-}
-
 /// Rewrites calls to start(), end(), range(), and step() into number literals,
 /// since their values are constant for a given query execution.
 /// Ported from Prometheus' foldQueryContextFunctions in promql/engine.go.
@@ -553,11 +426,11 @@ pub fn preprocess_expr(
     step_ms: i64,
 ) -> Result<(), String> {
     fold_query_context_functions(expr, start_ms, end_ms, step_ms);
-    evaluate_duration_expressions(
-        expr,
-        step_ms as f64 / 1000.0,
-        (end_ms - start_ms) as f64 / 1000.0,
-    )?;
+    DurationVisitor::new(
+        Duration::from_millis(step_ms.max(0) as u64),
+        Duration::from_millis((end_ms - start_ms).max(0) as u64),
+    )
+    .visit(expr)?;
     let result = preprocess_expr_helper(expr, start_ms, end_ms, step_ms)?;
     if result.should_wrap {
         *expr = Expr::StepInvariant(Box::new(mimir_promql::StepInvariantExpr {
