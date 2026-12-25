@@ -3943,6 +3943,9 @@ const CLASSIC_REGRESSION_QUERIES: &[&str] = &[
     // Copies of histograms with custom buckets have no zero bucket.
     "-(nhcb * Inf)",
     "irate((nhcb * Inf)[2m:30s])",
+    // An average whose sum overflows.
+    "avg(rate(hi[2m]) or label_replace(rate(hi[2m]) / 0, \"inst\", \"x\", \"\", \"\"))",
+    "avg by () (rate(hi[2m]) / on(job) group_right(inst) fill(0) mixed)",
 ];
 
 #[test]
