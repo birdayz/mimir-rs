@@ -233,7 +233,10 @@ func cmdFrontendQueryExact(input []byte) (*w5FrontendResponse, error) {
 
 	engine := w4PrometheusEngine(false)
 	if req.Engine == "mimir" {
-		mimirEngine, err := w4MimirEngine(false)
+		opts := streamingpromql.NewTestEngineOpts()
+		// Like createQueryFrontendPromQLEngineOptions in pkg/mimir/modules.go.
+		opts.EagerLoadSelectors = true
+		mimirEngine, err := w4MimirEngineWithOpts(opts, false)
 		if err != nil {
 			return nil, err
 		}
