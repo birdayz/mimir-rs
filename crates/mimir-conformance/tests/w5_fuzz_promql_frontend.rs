@@ -2711,6 +2711,7 @@ const MQE_REGRESSION_QUERIES: &[&str] = &[
     "histogram_quantile(-1, h offset 1m - h)",
     // Histograms without buckets, with NaN counts, or with a NaN zero bucket.
     "nhcb * NaN",
+    "info(nhcb * NaN, {__name__=\"build_info\"})",
     "nhcb @ end() * NaN",
     "nhcb @ start() / 0",
     "-avg_over_time(nhcb[1m] @ start())",

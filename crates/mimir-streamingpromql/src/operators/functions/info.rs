@@ -19,6 +19,7 @@ use super::info_group::{
 };
 use crate::types::annotations::{Annotations, Error};
 use crate::types::data::{InstantVectorSeriesData, QueryTimeRange, SeriesMetadata};
+use crate::types::histogram::copy_shared;
 use crate::types::operator::{
     InstantVectorOperator, Matcher, Matchers, Operator, PrepareParams, SeriesOperator,
 };
@@ -507,8 +508,9 @@ impl InstantVectorOperator for InfoFunction {
                 }
             }
             self.groups.reset(signature);
-            for point in result.histograms {
+            for mut point in result.histograms {
                 if let Some(i) = stored_series_index(self.groups.at(point.t), &output_indexes) {
+                    point.h = point.h.map(copy_shared);
                     self.stored_series_results[i].histograms.push(point);
                 }
             }
