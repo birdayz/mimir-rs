@@ -1077,10 +1077,30 @@ pub fn node_from_expr(expr: &Expr, time_range: QueryTimeRange) -> Result<Box<dyn
                 args,
             };
             if c.func.name == "timestamp" && node.args.len() == 1 {
-                if let Some(v) = node.args[0].as_any().downcast_ref::<VectorSelector>() {
-                    let mut v = v.clone();
-                    v.details.return_sample_timestamps = true;
-                    node.args[0] = Box::new(v);
+                let step_invariant = node.args[0]
+                    .as_any()
+                    .downcast_ref::<StepInvariantExpression>()
+                    .and_then(|s| s.inner.as_deref());
+                let selector = step_invariant
+                    .unwrap_or(node.args[0].as_ref())
+                    .as_any()
+                    .downcast_ref::<VectorSelector>()
+                    .cloned();
+                if let Some(mut selector) = selector {
+                    let is_step_invariant = step_invariant.is_some();
+                    selector.details.return_sample_timestamps = true;
+                    node.args[0] = Box::new(selector);
+                    if is_step_invariant {
+                        return Ok(Box::new(StepInvariantExpression {
+                            node_id: 0,
+                            details: Default::default(),
+                            inner: Some(Box::new(DeduplicateAndMerge {
+                                node_id: 0,
+                                details: Default::default(),
+                                inner: Some(Box::new(node)),
+                            })),
+                        }));
+                    }
                 }
             }
             let result_type = c.func.return_type;
