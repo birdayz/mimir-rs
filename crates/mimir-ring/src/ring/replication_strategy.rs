@@ -107,7 +107,50 @@ impl Default for ReplicationSet {
     }
 }
 
+/// Health filtering of a key's candidate replicas.
+///
+/// Implementors provide at least one of [`Self::filter_indexes`] or [`Self::filter`]; each has a
+/// default written in terms of the other. Built-in strategies implement `filter_indexes`, so the
+/// owned `filter` (used by `Ring::get`) and the borrowed batch lookup (`Ring::get_batch`) share
+/// one decision.
 pub trait ReplicationStrategy: Send + Sync {
+    /// Borrowed form of [`Self::filter`]: decides over `instances` without taking ownership and
+    /// pushes the positions to keep, in order, onto `keep` (which the caller clears). Returns the
+    /// tolerated number of failures (`max_failures`).
+    #[allow(clippy::too_many_arguments)]
+    fn filter_indexes(
+        &self,
+        instances: &[&InstanceDesc],
+        keep: &mut Vec<usize>,
+        op: Operation,
+        replication_factor: usize,
+        heartbeat_timeout: Duration,
+        zone_awareness_enabled: bool,
+        now: SystemTime,
+    ) -> Result<usize, RingError> {
+        let owned: Vec<InstanceDesc> = instances.iter().map(|d| (*d).clone()).collect();
+        let (kept, max_failures) = self.filter(
+            owned,
+            op,
+            replication_factor,
+            heartbeat_timeout,
+            zone_awareness_enabled,
+            now,
+        )?;
+        // `filter` returns an order-preserving subset of its input.
+        let mut pos = 0;
+        for k in &kept {
+            while pos < instances.len() && instances[pos] != k {
+                pos += 1;
+            }
+            if pos < instances.len() {
+                keep.push(pos);
+                pos += 1;
+            }
+        }
+        Ok(max_failures)
+    }
+
     fn filter(
         &self,
         instances: Vec<InstanceDesc>,
@@ -116,7 +159,38 @@ pub trait ReplicationStrategy: Send + Sync {
         heartbeat_timeout: Duration,
         zone_awareness_enabled: bool,
         now: SystemTime,
-    ) -> Result<(Vec<InstanceDesc>, usize), RingError>;
+    ) -> Result<(Vec<InstanceDesc>, usize), RingError> {
+        let mut keep = Vec::with_capacity(instances.len());
+        let max_failures = {
+            let refs: Vec<&InstanceDesc> = instances.iter().collect();
+            self.filter_indexes(
+                &refs,
+                &mut keep,
+                op,
+                replication_factor,
+                heartbeat_timeout,
+                zone_awareness_enabled,
+                now,
+            )?
+        };
+        if keep.len() == instances.len() {
+            return Ok((instances, max_failures));
+        }
+        let mut next = keep.into_iter().peekable();
+        let kept = instances
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, inst)| {
+                if next.peek() == Some(&i) {
+                    next.next();
+                    Some(inst)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok((kept, max_failures))
+    }
 
     fn supports_expanded_replication(&self) -> bool;
 }
@@ -125,80 +199,58 @@ pub trait ReplicationStrategy: Send + Sync {
 pub struct DefaultReplicationStrategy;
 
 impl ReplicationStrategy for DefaultReplicationStrategy {
-    fn filter(
+    fn filter_indexes(
         &self,
-        instances: Vec<InstanceDesc>,
+        instances: &[&InstanceDesc],
+        keep: &mut Vec<usize>,
         op: Operation,
         mut replication_factor: usize,
         heartbeat_timeout: Duration,
         zone_awareness_enabled: bool,
         now: SystemTime,
-    ) -> Result<(Vec<InstanceDesc>, usize), RingError> {
+    ) -> Result<usize, RingError> {
         if instances.len() > replication_factor {
             replication_factor = instances.len();
         }
         let min_success = (replication_factor / 2) + 1;
 
-        if instances
-            .iter()
-            .all(|inst| inst.is_healthy(op, heartbeat_timeout, now))
-        {
-            if instances.len() < min_success {
-                let msg = if zone_awareness_enabled {
-                    format!(
-                        "at least {} live replicas required across different availability zones, could only find {}",
-                        min_success,
-                        instances.len(),
-                    )
-                } else {
-                    format!(
-                        "at least {} live replicas required, could only find {}",
-                        min_success,
-                        instances.len(),
-                    )
-                };
-                return Err(RingError::TooFewReplicas(msg));
-            }
-            let max_failures = instances.len() - min_success;
-            return Ok((instances, max_failures));
-        }
-
-        let mut healthy = Vec::with_capacity(instances.len());
-        let mut unhealthy = Vec::new();
-        for inst in instances {
+        let start = keep.len();
+        let mut any_unhealthy = false;
+        for (i, inst) in instances.iter().enumerate() {
             if inst.is_healthy(op, heartbeat_timeout, now) {
-                healthy.push(inst);
+                keep.push(i);
             } else {
-                unhealthy.push(inst.addr);
+                any_unhealthy = true;
             }
         }
+        let healthy = keep.len() - start;
 
-        if healthy.len() < min_success {
-            let unhealthy_str = if unhealthy.is_empty() {
-                String::new()
-            } else {
+        if healthy < min_success {
+            let unhealthy_str = if any_unhealthy {
+                let unhealthy: Vec<&str> = instances
+                    .iter()
+                    .filter(|inst| !inst.is_healthy(op, heartbeat_timeout, now))
+                    .map(|inst| inst.addr.as_str())
+                    .collect();
                 format!(" - unhealthy instances: {}", unhealthy.join(","))
+            } else {
+                String::new()
             };
             let msg = if zone_awareness_enabled {
                 format!(
                     "at least {} live replicas required across different availability zones, could only find {}{}",
-                    min_success,
-                    healthy.len(),
-                    unhealthy_str
+                    min_success, healthy, unhealthy_str
                 )
             } else {
                 format!(
                     "at least {} live replicas required, could only find {}{}",
-                    min_success,
-                    healthy.len(),
-                    unhealthy_str
+                    min_success, healthy, unhealthy_str
                 )
             };
             return Err(RingError::TooFewReplicas(msg));
         }
 
-        let max_failures = healthy.len() - min_success;
-        Ok((healthy, max_failures))
+        Ok(healthy - min_success)
     }
 
     fn supports_expanded_replication(&self) -> bool {
@@ -210,38 +262,44 @@ impl ReplicationStrategy for DefaultReplicationStrategy {
 pub struct IgnoreUnhealthyInstancesReplicationStrategy;
 
 impl ReplicationStrategy for IgnoreUnhealthyInstancesReplicationStrategy {
-    fn filter(
+    fn filter_indexes(
         &self,
-        instances: Vec<InstanceDesc>,
+        instances: &[&InstanceDesc],
+        keep: &mut Vec<usize>,
         op: Operation,
         _replication_factor: usize,
         heartbeat_timeout: Duration,
         _zone_awareness_enabled: bool,
         now: SystemTime,
-    ) -> Result<(Vec<InstanceDesc>, usize), RingError> {
-        let mut healthy = Vec::with_capacity(instances.len());
-        let mut unhealthy = Vec::new();
-        for inst in instances {
+    ) -> Result<usize, RingError> {
+        let start = keep.len();
+        let mut any_unhealthy = false;
+        for (i, inst) in instances.iter().enumerate() {
             if inst.is_healthy(op, heartbeat_timeout, now) {
-                healthy.push(inst);
+                keep.push(i);
             } else {
-                unhealthy.push(inst.addr);
+                any_unhealthy = true;
             }
         }
+        let healthy = keep.len() - start;
 
-        if healthy.is_empty() {
-            let unhealthy_str = if unhealthy.is_empty() {
-                String::new()
-            } else {
+        if healthy == 0 {
+            let unhealthy_str = if any_unhealthy {
+                let unhealthy: Vec<&str> = instances
+                    .iter()
+                    .filter(|inst| !inst.is_healthy(op, heartbeat_timeout, now))
+                    .map(|inst| inst.addr.as_str())
+                    .collect();
                 format!(" - unhealthy instances: {}", unhealthy.join(","))
+            } else {
+                String::new()
             };
             return Err(RingError::TooFewReplicas(format!(
                 "at least 1 healthy replica required, could only find 0{unhealthy_str}"
             )));
         }
 
-        let max_failures = healthy.len() - 1;
-        Ok((healthy, max_failures))
+        Ok(healthy - 1)
     }
 
     fn supports_expanded_replication(&self) -> bool {

@@ -900,8 +900,35 @@ impl Ring {
         op: Operation,
         replication_factor: usize,
     ) -> Result<Vec<InstanceDesc>, RingError> {
+        let mut indexes = Vec::with_capacity(replication_factor + 2);
+        Self::find_instance_indexes_for_key(
+            inner,
+            zone_awareness_enabled,
+            max_zones,
+            key,
+            op,
+            replication_factor,
+            &mut indexes,
+        )?;
+        let ring_instances = inner.token_table.instances.as_slice();
+        Ok(indexes
+            .iter()
+            .map(|&i| ring_instances[i as usize].clone())
+            .collect())
+    }
+
+    /// [`Self::find_instances_for_key`] without cloning: pushes the selected instances' indexes
+    /// into `inner.token_table.instances` onto `instances` (which the caller clears).
+    fn find_instance_indexes_for_key(
+        inner: &RingInner,
+        zone_awareness_enabled: bool,
+        max_zones: usize,
+        key: u32,
+        op: Operation,
+        replication_factor: usize,
+        instances: &mut Vec<u32>,
+    ) -> Result<(), RingError> {
         let mut replica_set_size = replication_factor;
-        let mut instances = Vec::with_capacity(replica_set_size + 2);
         let n_tokens = inner.ring_tokens.len();
         let start = search_token(&inner.ring_tokens, key);
         let max_instances = inner.token_table.instances.len();
@@ -995,7 +1022,7 @@ impl Ring {
             }
             seen_len += 1;
 
-            let instance = ring_instances[meta.instance_idx as usize].clone();
+            let instance = &ring_instances[meta.instance_idx as usize];
 
             if op.should_extend_raw_state(instance.state) {
                 replica_set_size += 1;
@@ -1005,10 +1032,82 @@ impl Ring {
                 }
             }
 
-            instances.push(instance);
+            instances.push(meta.instance_idx);
         }
 
-        Ok(instances)
+        Ok(())
+    }
+
+    /// Replication sets of many keys at once, as [`Self::get`] would return them one by one (same
+    /// instances in the same order, same `max_errors`, same errors), but under a single read lock
+    /// and without cloning an `InstanceDesc` per key: each distinct replica is cloned once into
+    /// `out.instances` and keys reference it by slot. Health is evaluated against one `now` for
+    /// the whole batch.
+    pub fn get_batch(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        out: &mut batch::BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        self.get_batch_at(keys, op, SystemTime::now(), out)
+    }
+
+    pub fn get_batch_at(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        now: SystemTime,
+        out: &mut batch::BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        let inner = self.inner.read();
+        if inner.ring_tokens.is_empty() {
+            return Err(RingError::EmptyRing);
+        }
+        let replication_factor = self.settings.replication_factor;
+        let ring_instances = inner.token_table.instances.as_slice();
+        // Token-table index -> slot in `out.instances`, filled on first use.
+        let mut slot_of = vec![u32::MAX; ring_instances.len()];
+        let mut indexes: Vec<u32> = Vec::with_capacity(replication_factor + 2);
+        let mut refs: Vec<&InstanceDesc> = Vec::with_capacity(replication_factor + 2);
+        let mut keep: Vec<usize> = Vec::with_capacity(replication_factor + 2);
+        for &key in keys {
+            indexes.clear();
+            Self::find_instance_indexes_for_key(
+                &inner,
+                self.settings.zone_awareness_enabled,
+                self.settings.replication_factor,
+                key,
+                op,
+                replication_factor,
+                &mut indexes,
+            )?;
+            refs.clear();
+            refs.extend(indexes.iter().map(|&i| &ring_instances[i as usize]));
+            keep.clear();
+            let max_errors = self.strategy.filter_indexes(
+                &refs,
+                &mut keep,
+                op,
+                replication_factor,
+                self.settings.heartbeat_timeout,
+                self.settings.zone_awareness_enabled,
+                now,
+            )?;
+            for &p in &keep {
+                let ti = indexes[p] as usize;
+                let slot = match slot_of[ti] {
+                    u32::MAX => {
+                        let s = out.intern(&ring_instances[ti]);
+                        slot_of[ti] = s;
+                        s
+                    }
+                    s => s,
+                };
+                out.replicas.push(slot);
+            }
+            out.end_key(max_errors);
+        }
+        Ok(())
     }
 
     pub fn get_all_healthy(&self, op: Operation) -> Result<ReplicationSet, RingError> {

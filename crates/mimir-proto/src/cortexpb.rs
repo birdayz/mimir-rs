@@ -825,6 +825,133 @@ impl prost::Message for PreallocWriteRequestMessage {
     }
 }
 
+/// Encode-only outbound `WriteRequest` for one ingester that borrows the series and metadata of
+/// a write request shared by every replica, mirroring Go where each per-ingester request holds
+/// `[]PreallocTimeseries` pointers into the single decoded request (`pkg/distributor/distributor.go`
+/// `send`) and marshals them in place (`PreallocTimeseries.MarshalToSizedBuffer`,
+/// `pkg/mimirpb/timeseries.go:309-315`).
+///
+/// Encoding walks `indexes` and writes each entry straight out of `request`: cached unmodified RW1
+/// wire bytes verbatim, otherwise the decoded `TimeSeries`. The bytes are identical to encoding
+/// [`PreallocWriteRequestMessage`] (or `WriteRequest::for_indexes` when nothing is cached), but no
+/// per-series `TimeSeries` or `Bytes` is cloned. Materializing a cloned message per ingester bumped
+/// the shared request buffer's atomic refcount once per label name and value (or once per cached
+/// series), concurrently from every replica's task and again on drop, so those cache-line-contended
+/// atomics became the distributor's dominant CPU cost on many-core hosts.
+///
+/// `skip_label_count_validation` is never emitted, as in both materialized forms.
+#[derive(Clone, Debug, Default)]
+pub struct SharedWriteRequestSlice {
+    pub request: std::sync::Arc<WriteRequest>,
+    /// Optional unmodified RW1 wire bytes per `request.timeseries` index.
+    pub raw_timeseries: Option<std::sync::Arc<[Option<Bytes>]>>,
+    /// Entries owned by this replica: `< initial_metadata_index` selects `request.timeseries[i]`,
+    /// otherwise `request.metadata[i - initial_metadata_index]`. Out-of-range entries are skipped.
+    pub indexes: std::sync::Arc<[usize]>,
+    pub initial_metadata_index: usize,
+}
+
+enum SharedSliceSeries<'a> {
+    Raw(&'a Bytes),
+    Owned(&'a TimeSeries),
+}
+
+impl SharedWriteRequestSlice {
+    fn series(&self) -> impl Iterator<Item = SharedSliceSeries<'_>> + '_ {
+        self.indexes.iter().filter_map(move |&i| {
+            if i >= self.initial_metadata_index {
+                return None;
+            }
+            if let Some(raw) = self
+                .raw_timeseries
+                .as_ref()
+                .and_then(|r| r.get(i))
+                .and_then(Option::as_ref)
+            {
+                return Some(SharedSliceSeries::Raw(raw));
+            }
+            self.request.timeseries.get(i).map(SharedSliceSeries::Owned)
+        })
+    }
+
+    fn metadata(&self) -> impl Iterator<Item = &MetricMetadata> + '_ {
+        self.indexes.iter().filter_map(move |&i| {
+            i.checked_sub(self.initial_metadata_index)
+                .and_then(|j| self.request.metadata.get(j))
+        })
+    }
+}
+
+impl prost::Message for SharedWriteRequestSlice {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut)
+    where
+        Self: Sized,
+    {
+        for ts in self.series() {
+            match ts {
+                SharedSliceSeries::Raw(raw) => {
+                    prost::encoding::encode_key(1, prost::encoding::WireType::LengthDelimited, buf);
+                    prost::encoding::encode_varint(raw.len() as u64, buf);
+                    buf.put_slice(raw);
+                }
+                SharedSliceSeries::Owned(ts) => prost::encoding::message::encode(1, ts, buf),
+            }
+        }
+        if self.request.source != 0 {
+            prost::encoding::int32::encode(2, &self.request.source, buf);
+        }
+        for m in self.metadata() {
+            prost::encoding::message::encode(3, m, buf);
+        }
+        if self.request.skip_label_validation {
+            prost::encoding::bool::encode(1000, &self.request.skip_label_validation, buf);
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        _tag: u32,
+        _wire_type: prost::encoding::WireType,
+        _buf: &mut impl prost::bytes::Buf,
+        _ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError>
+    where
+        Self: Sized,
+    {
+        Err(prost::DecodeError::new(
+            "SharedWriteRequestSlice is encode-only; decode into WriteRequest",
+        ))
+    }
+
+    fn encoded_len(&self) -> usize {
+        let mut len = 0usize;
+        for ts in self.series() {
+            len += match ts {
+                SharedSliceSeries::Raw(raw) => {
+                    prost::encoding::key_len(1)
+                        + prost::encoding::encoded_len_varint(raw.len() as u64)
+                        + raw.len()
+                }
+                SharedSliceSeries::Owned(ts) => prost::encoding::message::encoded_len(1, ts),
+            };
+        }
+        if self.request.source != 0 {
+            len += prost::encoding::int32::encoded_len(2, &self.request.source);
+        }
+        for m in self.metadata() {
+            len += prost::encoding::message::encoded_len(3, m);
+        }
+        if self.request.skip_label_validation {
+            len += prost::encoding::bool::encoded_len(1000, &self.request.skip_label_validation);
+        }
+        len
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 impl WriteRequest {
     /// Returns the minimum timestamp (milliseconds) among all series in the WriteRequest,
     /// or `i64::MAX` if empty. Ported from `WriteRequest.MinTimestamp` in `pkg/mimirpb/custom.go`.

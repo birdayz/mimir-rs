@@ -2,7 +2,6 @@
 //!
 //! Ported from github.com/grafana/dskit/ring/batch.go
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -17,15 +16,112 @@ use super::replication_set_tracker::{BoxDynError, ContextError, RingContext};
 use super::replication_strategy::{Operation, ReplicationSet};
 use super::{Ring, RingError};
 
+/// Replication sets of a batch of keys: distinct instances are stored once and each key lists
+/// the slots of its replicas. Instances are deduplicated by `addr`, keeping the first descriptor
+/// seen, exactly like the per-instance grouping of `DoBatch`.
+#[derive(Debug)]
+pub struct BatchReplicationSets {
+    /// Distinct replicas referenced by `replicas`.
+    pub instances: Vec<InstanceDesc>,
+    /// Slots into `instances`; key `k` owns `replicas[offsets[k]..offsets[k + 1]]`.
+    pub replicas: Vec<u32>,
+    pub offsets: Vec<u32>,
+    /// `max_errors` of each key's replication set.
+    pub max_errors: Vec<u32>,
+}
+
+impl Default for BatchReplicationSets {
+    fn default() -> Self {
+        Self {
+            instances: Vec::new(),
+            replicas: Vec::new(),
+            offsets: vec![0],
+            max_errors: Vec::new(),
+        }
+    }
+}
+
+impl BatchReplicationSets {
+    pub fn with_capacity(keys: usize, replication_factor: usize) -> Self {
+        let mut offsets = Vec::with_capacity(keys + 1);
+        offsets.push(0);
+        Self {
+            instances: Vec::new(),
+            replicas: Vec::with_capacity(keys.saturating_mul(replication_factor)),
+            offsets,
+            max_errors: Vec::with_capacity(keys),
+        }
+    }
+
+    /// Number of keys resolved so far.
+    pub fn len(&self) -> usize {
+        self.max_errors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.max_errors.is_empty()
+    }
+
+    /// Slot of the instance with `desc.addr`, cloning `desc` on first sight.
+    pub fn intern(&mut self, desc: &InstanceDesc) -> u32 {
+        if let Some(pos) = self.instances.iter().position(|d| d.addr == desc.addr) {
+            return pos as u32;
+        }
+        self.instances.push(desc.clone());
+        (self.instances.len() - 1) as u32
+    }
+
+    /// Closes the current key: its replicas are the slots pushed onto `replicas` since the
+    /// previous `end_key`.
+    pub fn end_key(&mut self, max_errors: usize) {
+        self.offsets.push(self.replicas.len() as u32);
+        self.max_errors.push(max_errors as u32);
+    }
+
+    /// Replica slots of key `k`.
+    pub fn key_replicas(&self, k: usize) -> &[u32] {
+        &self.replicas[self.offsets[k] as usize..self.offsets[k + 1] as usize]
+    }
+}
+
 pub trait DoBatchRing: Send + Sync {
     fn get_replication_set(&self, key: u32, op: Operation) -> Result<ReplicationSet, RingError>;
     fn replication_factor(&self) -> usize;
     fn instances_count(&self) -> usize;
+
+    /// Appends the replication sets of `keys` to `out`, stopping at the first error, with the
+    /// same result as calling [`Self::get_replication_set`] per key. Rings that can resolve keys
+    /// without cloning an `InstanceDesc` per key (see `Ring::get_batch`) override this.
+    fn get_replication_sets(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        out: &mut BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        for &key in keys {
+            let rs = self.get_replication_set(key, op)?;
+            for desc in &rs.instances {
+                let slot = out.intern(desc);
+                out.replicas.push(slot);
+            }
+            out.end_key(rs.max_errors);
+        }
+        Ok(())
+    }
 }
 
 impl DoBatchRing for Ring {
     fn get_replication_set(&self, key: u32, op: Operation) -> Result<ReplicationSet, RingError> {
         self.get(key, op)
+    }
+
+    fn get_replication_sets(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        out: &mut BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        self.get_batch(keys, op, out)
     }
 
     fn replication_factor(&self) -> usize {
@@ -122,35 +218,57 @@ impl BatchTracker {
         is_client_error: &dyn Fn(&(dyn std::error::Error + 'static)) -> bool,
     ) {
         for it in item_trackers {
-            if let Some(ref e) = err {
-                let err_count = it.record_error(Arc::clone(e), is_client_error);
-                if (err_count > it.max_failures
-                    || it.remaining.fetch_sub(1, Ordering::AcqRel) - 1 == 0)
-                    && self.rpcs_failed.fetch_add(1, Ordering::AcqRel) + 1 == 1
-                {
-                    if let Some(tx) = self.err_tx.lock().take() {
-                        let _ = tx.send(Arc::clone(e));
-                    }
+            self.record_one(it, err.as_ref(), is_client_error);
+        }
+    }
+
+    /// [`Self::record`] over `item_trackers[i]` for each `i` in `indexes`, for callers that keep
+    /// all trackers in one shared slice instead of an `Arc` per item.
+    pub fn record_indexed(
+        &self,
+        item_trackers: &[ItemTracker],
+        indexes: &[usize],
+        err: Option<BoxDynError>,
+        is_client_error: &dyn Fn(&(dyn std::error::Error + 'static)) -> bool,
+    ) {
+        for &i in indexes {
+            self.record_one(&item_trackers[i], err.as_ref(), is_client_error);
+        }
+    }
+
+    fn record_one(
+        &self,
+        it: &ItemTracker,
+        err: Option<&BoxDynError>,
+        is_client_error: &dyn Fn(&(dyn std::error::Error + 'static)) -> bool,
+    ) {
+        if let Some(e) = err {
+            let err_count = it.record_error(Arc::clone(e), is_client_error);
+            if (err_count > it.max_failures || it.remaining.fetch_sub(1, Ordering::AcqRel) - 1 == 0)
+                && self.rpcs_failed.fetch_add(1, Ordering::AcqRel) + 1 == 1
+            {
+                if let Some(tx) = self.err_tx.lock().take() {
+                    let _ = tx.send(Arc::clone(e));
                 }
-            } else {
-                let succeeded = it.succeeded.fetch_add(1, Ordering::AcqRel) + 1;
-                if succeeded == it.min_success {
-                    if self.rpcs_pending.fetch_sub(1, Ordering::AcqRel) - 1 == 0 {
-                        if let Some(tx) = self.done_tx.lock().take() {
-                            let _ = tx.send(());
-                        }
-                    }
-                    continue;
+            }
+            return;
+        }
+        let succeeded = it.succeeded.fetch_add(1, Ordering::AcqRel) + 1;
+        if succeeded == it.min_success {
+            if self.rpcs_pending.fetch_sub(1, Ordering::AcqRel) - 1 == 0 {
+                if let Some(tx) = self.done_tx.lock().take() {
+                    let _ = tx.send(());
                 }
-                if succeeded < it.min_success
-                    && it.remaining.fetch_sub(1, Ordering::AcqRel) - 1 == 0
-                    && self.rpcs_failed.fetch_add(1, Ordering::AcqRel) + 1 == 1
-                {
-                    if let Some(tx) = self.err_tx.lock().take() {
-                        if let Some(stored) = it.load_err() {
-                            let _ = tx.send(stored);
-                        }
-                    }
+            }
+            return;
+        }
+        if succeeded < it.min_success
+            && it.remaining.fetch_sub(1, Ordering::AcqRel) - 1 == 0
+            && self.rpcs_failed.fetch_add(1, Ordering::AcqRel) + 1 == 1
+        {
+            if let Some(tx) = self.err_tx.lock().take() {
+                if let Some(stored) = it.load_err() {
+                    let _ = tx.send(stored);
                 }
             }
         }
@@ -218,50 +336,47 @@ where
         .len()
         .saturating_mul(r.replication_factor().saturating_add(1))
         / instances_count;
-    let mut item_trackers: Vec<Arc<ItemTracker>> = Vec::with_capacity(keys.len());
+    // Resolve every key's replication set first (one ring read lock per chunk, no per-key
+    // InstanceDesc clone), then group the keys by instance. Cancellation is checked between
+    // chunks of 10,000 keys, as upstream checks it every 10,000 keys.
+    let mut sets = BatchReplicationSets::with_capacity(keys.len(), r.replication_factor());
+    for chunk in keys.chunks(10_000) {
+        if let Some(cause) = ctx.cause() {
+            cleanup();
+            return Err(cause);
+        }
+        if let Err(e) = r.get_replication_sets(chunk, op, &mut sets) {
+            cleanup();
+            return Err(Arc::new(e));
+        }
+    }
 
     struct BatchInstance {
         desc: InstanceDesc,
-        item_trackers: Vec<Arc<ItemTracker>>,
+        tracker_indexes: Vec<usize>,
         indexes: Vec<usize>,
     }
-    let mut instances: HashMap<String, BatchInstance> = HashMap::with_capacity(instances_count);
-
-    for (i, &key) in keys.iter().enumerate() {
-        if i % 10_000 == 0 {
-            if let Some(cause) = ctx.cause() {
-                cleanup();
-                return Err(cause);
-            }
-        }
-
-        let rs = match r.get_replication_set(key, op) {
-            Ok(rs) => rs,
-            Err(e) => {
-                cleanup();
-                return Err(Arc::new(e));
-            }
-        };
-
-        let min_success = rs.instances.len().saturating_sub(rs.max_errors) as i32;
-        let max_failures = rs.max_errors as i32;
-        let it = Arc::new(ItemTracker::new(
+    let mut instances: Vec<Option<BatchInstance>> = Vec::new();
+    instances.resize_with(sets.instances.len(), || None);
+    let mut item_trackers: Vec<ItemTracker> = Vec::with_capacity(keys.len());
+    for i in 0..sets.len() {
+        let replicas = sets.key_replicas(i);
+        let max_errors = sets.max_errors[i] as usize;
+        let min_success = replicas.len().saturating_sub(max_errors) as i32;
+        item_trackers.push(ItemTracker::new(
             min_success,
-            max_failures,
-            rs.instances.len() as i32,
+            max_errors as i32,
+            replicas.len() as i32,
         ));
-        for desc in rs.instances {
-            let entry = instances
-                .entry(desc.addr.clone())
-                .or_insert_with(|| BatchInstance {
-                    desc,
-                    item_trackers: Vec::with_capacity(expected_per_inst),
-                    indexes: Vec::with_capacity(expected_per_inst),
-                });
-            entry.item_trackers.push(Arc::clone(&it));
+        for &slot in replicas {
+            let entry = instances[slot as usize].get_or_insert_with(|| BatchInstance {
+                desc: sets.instances[slot as usize].clone(),
+                tracker_indexes: Vec::with_capacity(expected_per_inst),
+                indexes: Vec::with_capacity(expected_per_inst),
+            });
+            entry.tracker_indexes.push(i);
             entry.indexes.push(i);
         }
-        item_trackers.push(it);
     }
 
     if let Some(cause) = ctx.cause() {
@@ -270,12 +385,14 @@ where
     }
 
     let (tracker, done_rx, err_rx) = BatchTracker::new(item_trackers.len() as i32);
+    let item_trackers: Arc<[ItemTracker]> = item_trackers.into();
     let callback = Arc::new(callback);
     let mut handles = Vec::with_capacity(instances.len());
 
     let parent_trace = mimir_common::tracing::current_propagation_context();
-    for (_, inst) in instances {
+    for inst in instances.into_iter().flatten() {
         let cb = Arc::clone(&callback);
+        let trackers = Arc::clone(&item_trackers);
         let tr = Arc::clone(&tracker);
         let ice = Arc::clone(&is_client_error);
         let trace_ctx = parent_trace.clone();
@@ -289,7 +406,7 @@ where
                 }
                 None => cb(inst.desc, inst.indexes).await,
             };
-            tr.record(&inst.item_trackers, res.err(), ice.as_ref());
+            tr.record_indexed(&trackers, &inst.tracker_indexes, res.err(), ice.as_ref());
         }));
     }
 

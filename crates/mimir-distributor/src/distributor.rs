@@ -16,7 +16,7 @@ use mimir_proto::ingesterpb::{LabelValueSeriesCount, LabelValues, LabelValuesCar
 use mimir_proto::sharding::shard_by_metric_name;
 use mimir_ring::partition_ring::ring::PartitionKeys;
 use mimir_ring::partition_ring::{ActivePartitionBatchRing, PartitionRing as IngestPartitionRing};
-use mimir_ring::ring::batch::{do_batch, DoBatchRing};
+use mimir_ring::ring::batch::{do_batch, BatchReplicationSets, DoBatchRing};
 use mimir_ring::ring::replication_set_tracker::{BoxDynError, RingContext};
 use mimir_ring::ring::replication_strategy::{Operation, ReplicationSet, WRITE_NO_EXTEND};
 use mimir_ring::ring::RingError;
@@ -217,6 +217,25 @@ pub trait PushRing: Send + Sync {
     fn replication_factor(&self) -> usize;
     fn instances_count(&self) -> usize;
     fn shuffle_shard(self: Arc<Self>, user_id: &str, shard_size: usize) -> Arc<dyn PushRing>;
+    /// Batch form of [`Self::get_replication_set`] for DoBatch; see
+    /// [`DoBatchRing::get_replication_sets`]. `Ring` resolves the whole batch without cloning an
+    /// `InstanceDesc` per key.
+    fn get_replication_sets(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        out: &mut BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        for &key in keys {
+            let rs = self.get_replication_set(key, op)?;
+            for desc in &rs.instances {
+                let slot = out.intern(desc);
+                out.replicas.push(slot);
+            }
+            out.end_key(rs.max_errors);
+        }
+        Ok(())
+    }
 }
 
 /// Adapter implementing dskit's DoBatchRing over a type-erased PushRing.
@@ -225,6 +244,15 @@ pub struct DoBatchRingAdapter<'a>(pub &'a dyn PushRing);
 impl DoBatchRing for DoBatchRingAdapter<'_> {
     fn get_replication_set(&self, key: u32, op: Operation) -> Result<ReplicationSet, RingError> {
         self.0.get_replication_set(key, op)
+    }
+
+    fn get_replication_sets(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        out: &mut BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        self.0.get_replication_sets(keys, op, out)
     }
 
     fn replication_factor(&self) -> usize {
@@ -239,6 +267,15 @@ impl DoBatchRing for DoBatchRingAdapter<'_> {
 impl PushRing for mimir_ring::ring::Ring {
     fn get_replication_set(&self, key: u32, op: Operation) -> Result<ReplicationSet, RingError> {
         self.get(key, op)
+    }
+
+    fn get_replication_sets(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        out: &mut BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        self.get_batch(keys, op, out)
     }
 
     fn get_all_healthy(&self, op: Operation) -> Result<ReplicationSet, RingError> {
@@ -268,6 +305,15 @@ impl PushRing for mimir_ring::ring::Ring {
 impl DoBatchRing for dyn PushRing {
     fn get_replication_set(&self, key: u32, op: Operation) -> Result<ReplicationSet, RingError> {
         self.get_replication_set(key, op)
+    }
+
+    fn get_replication_sets(
+        &self,
+        keys: &[u32],
+        op: Operation,
+        out: &mut BatchReplicationSets,
+    ) -> Result<(), RingError> {
+        PushRing::get_replication_sets(self, keys, op, out)
     }
 
     fn replication_factor(&self) -> usize {
@@ -309,6 +355,19 @@ impl SharedPushRequest {
         self.indexes.iter().any(|&i| {
             i < self.initial_metadata_index && raw.get(i).and_then(Option::as_ref).is_some()
         })
+    }
+
+    /// Borrowing wire form of this replica's request: encodes the same bytes as
+    /// [`Self::materialize_prealloc`] (or [`Self::materialize`] when no raw bytes are cached)
+    /// without cloning any series, so replicas encoding concurrently never touch the shared
+    /// request buffer's refcount.
+    pub fn wire_slice(&self) -> mimir_proto::cortexpb::SharedWriteRequestSlice {
+        mimir_proto::cortexpb::SharedWriteRequestSlice {
+            request: Arc::clone(&self.request),
+            raw_timeseries: self.raw_timeseries.clone(),
+            indexes: Arc::clone(&self.indexes),
+            initial_metadata_index: self.initial_metadata_index,
+        }
     }
 
     /// Materializes a `PreallocWriteRequestMessage` preserving unmodified RW1 raw wire bytes.

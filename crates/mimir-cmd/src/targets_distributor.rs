@@ -999,27 +999,18 @@ impl IngesterPushClient for GrpcIngesterPushClient {
         metadata: &'a tonic::metadata::MetadataMap,
     ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
         Box::pin(async move {
-            if req.has_raw_timeseries() {
-                let prealloc = req.materialize_prealloc();
-                self.execute_push(
-                    ctx,
-                    user_id,
-                    prealloc,
-                    metadata,
-                    |mut client, req| async move { client.push_prealloc(req).await },
-                )
-                .await
-            } else {
-                let owned = req.materialize();
-                self.execute_push(
-                    ctx,
-                    user_id,
-                    owned,
-                    metadata,
-                    |mut client, req| async move { client.push(req).await },
-                )
-                .await
-            }
+            // Encode this replica's series straight out of the shared request: same wire bytes as
+            // `materialize_prealloc`/`materialize`, but no per-series clone (whose atomic `Bytes`
+            // refcount traffic, contended across the replicas' concurrent tasks, dominated CPU).
+            let slice = req.wire_slice();
+            self.execute_push(
+                ctx,
+                user_id,
+                slice,
+                metadata,
+                |mut client, req| async move { client.push_shared_slice(req).await },
+            )
+            .await
         })
     }
 }
