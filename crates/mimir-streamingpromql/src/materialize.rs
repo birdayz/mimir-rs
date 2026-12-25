@@ -15,8 +15,7 @@ use mimir_proto::streamingpromqlpb::core::{AggregationOperation, BinaryOperation
 
 use crate::operators::aggregations::count_values::CountValues;
 use crate::operators::aggregations::limitklimitratio::operator::Operator as LimitOperator;
-use crate::operators::aggregations::topkbottomk::instant_query::InstantQuery as TopKInstantQuery;
-use crate::operators::aggregations::topkbottomk::range_query::RangeQuery as TopKRangeQuery;
+use crate::operators::aggregations::topkbottomk::topk_bottomk;
 use crate::operators::aggregations::{Aggregation, QuantileAggregation};
 use crate::operators::binops::and_unless::AndUnlessBinaryOperation;
 use crate::operators::binops::binary_operation::Hints;
@@ -664,29 +663,16 @@ fn materialize_aggregate(
     use AggregationOperation as A;
     if op == A::AGGREGATION_TOPK as i32 || op == A::AGGREGATION_BOTTOMK as i32 {
         let param = materialize_scalar(child(node, 1, "AggregateExpression")?, time_range, ctx)?;
-        return Ok(if time_range.is_instant {
-            Box::new(TopKInstantQuery::new(
-                inner,
-                param,
-                time_range,
-                node.details.grouping.clone(),
-                node.details.without,
-                op == A::AGGREGATION_TOPK as i32,
-                Arc::clone(&ctx.memory_tracker),
-                pos,
-            ))
-        } else {
-            Box::new(TopKRangeQuery::new(
-                inner,
-                param,
-                time_range,
-                node.details.grouping.clone(),
-                node.details.without,
-                op == A::AGGREGATION_TOPK as i32,
-                Arc::clone(&ctx.memory_tracker),
-                pos,
-            ))
-        });
+        return Ok(topk_bottomk::new(
+            inner,
+            param,
+            time_range,
+            node.details.grouping.clone(),
+            node.details.without,
+            op == A::AGGREGATION_TOPK as i32,
+            Arc::clone(&ctx.memory_tracker),
+            pos,
+        ));
     }
     if op == A::AGGREGATION_LIMITK as i32 || op == A::AGGREGATION_LIMIT_RATIO as i32 {
         let param = materialize_scalar(child(node, 1, "AggregateExpression")?, time_range, ctx)?;
