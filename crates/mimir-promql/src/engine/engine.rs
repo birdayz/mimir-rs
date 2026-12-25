@@ -2113,7 +2113,7 @@ impl Evaluator {
                 let rv = r.get(idx).copied().unwrap_or(f64::NAN);
                 floats.push(FPoint {
                     t: ts,
-                    f: scalar_binop(b.op, lv, rv),
+                    f: scalar_binop(b.op, lv, rv)?,
                 });
                 self.account_result_samples(1, &mut temp_num_samples)?;
                 idx += 1;
@@ -5038,8 +5038,8 @@ fn match_labels(metric: &Labels, on: bool, names: &[String]) -> Labels {
     }
 }
 
-fn scalar_binop(op: ItemType, lhs: f64, rhs: f64) -> f64 {
-    match op {
+fn scalar_binop(op: ItemType, lhs: f64, rhs: f64) -> Result<f64, EngineError> {
+    Ok(match op {
         ItemType::Add => lhs + rhs,
         ItemType::Sub => lhs - rhs,
         ItemType::Mul => lhs * rhs,
@@ -5060,8 +5060,12 @@ fn scalar_binop(op: ItemType, lhs: f64, rhs: f64) -> f64 {
         ItemType::Lss => bool_to_float(lhs < rhs),
         ItemType::Gte => bool_to_float(lhs >= rhs),
         ItemType::Lte => bool_to_float(lhs <= rhs),
-        _ => f64::NAN,
-    }
+        _ => {
+            return Err(EngineError::InvalidQuery(format!(
+                "operator \"{op}\" not allowed for Scalar operations"
+            )))
+        }
+    })
 }
 
 fn bitwise_binop(op: ItemType, lhs: f64, rhs: f64) -> f64 {
@@ -5327,7 +5331,7 @@ fn vector_elem_binop(
             Ok(ElemBinop::Keep(Sample {
                 metric: lhs.metric.clone(),
                 t: lhs.t,
-                f: scalar_binop(op, l, r),
+                f: scalar_binop(op, l, r)?,
                 h: None,
                 drop_name: false,
             }))
