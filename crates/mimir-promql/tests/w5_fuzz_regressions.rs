@@ -237,6 +237,23 @@ fn date_functions_wrap_like_go_for_nan_and_infinite_inputs() {
     assert_eq!(vector(instant(s, "day_of_month(m)", 60_000))[0].1, 4.0);
 }
 
+fn values_of(series: Vec<Box<dyn StorageSeriesTrait>>, expr: &str, t: i64) -> Vec<(i64, f64)> {
+    match instant(series, expr, t).value.unwrap() {
+        Value::Matrix(m) => m[0].floats.iter().map(|p| (p.t, p.f)).collect(),
+        other => panic!("expected matrix, got {other:?}"),
+    }
+}
+
+#[test]
+fn at_modifier_inside_a_subquery_with_at_uses_the_offset_of_the_whole_path() {
+    // setOffsetForAtModifier subtracts the offset of the enclosing subqueries. The selector offset
+    // is recomputed without them only if the subquery starts at another time than its parent.
+    let g = || vec![series("g", &[], &[(0, 1.0), (60_000, 2.0), (300_000, 3.0)])];
+    let steps = |f: f64| (1..=5).map(|i| (i * 60_000, f)).collect::<Vec<_>>();
+    assert_eq!(values_of(g(), "(g @ 300)[5m:1m] @ 300", 60_000), steps(2.0));
+    assert_eq!(values_of(g(), "(g @ 300)[5m:1m] @ 300", 0), steps(3.0));
+}
+
 #[test]
 fn syntax_error_inside_an_aggregation_names_the_aggregation() {
     let q = Arc::new(StaticSeries::new(Vec::new()));

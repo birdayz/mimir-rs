@@ -5960,49 +5960,76 @@ fn extend_floats(
     out
 }
 
-fn set_offset_for_at_modifier(_eval_time: i64, expr: &mut Expr) {
-    fn walk(expr: &mut Expr, eval_time: i64) {
+fn set_offset_for_at_modifier(eval_time: i64, expr: &mut Expr) {
+    fn get_offset(
+        eval_time: i64,
+        timestamp: Option<i64>,
+        original_offset_ns: i64,
+        subq_offset_ns: i64,
+        subq_ts: Option<i64>,
+    ) -> i64 {
+        let Some(ts) = timestamp else {
+            return original_offset_ns;
+        };
+        let mut subq_offset_ns = subq_offset_ns;
+        if let Some(subq_ts) = subq_ts {
+            subq_offset_ns += (eval_time - subq_ts) * 1_000_000;
+        }
+        original_offset_ns + (eval_time - ts) * 1_000_000 - subq_offset_ns
+    }
+
+    fn walk(expr: &mut Expr, eval_time: i64, subq_offset_ns: i64, subq_ts: Option<i64>) {
         match expr {
             Expr::VectorSelector(vs) => {
-                if let Some(ts) = vs.timestamp {
-                    vs.offset_ns = vs.original_offset_ns + (eval_time - ts) * 1_000_000;
-                } else {
-                    vs.offset_ns = vs.original_offset_ns;
-                }
+                vs.offset_ns = get_offset(
+                    eval_time,
+                    vs.timestamp,
+                    vs.original_offset_ns,
+                    subq_offset_ns,
+                    subq_ts,
+                );
             }
-            Expr::MatrixSelector(m) => walk(&mut m.vector_selector, eval_time),
+            Expr::MatrixSelector(m) => {
+                walk(&mut m.vector_selector, eval_time, subq_offset_ns, subq_ts)
+            }
             Expr::Subquery(s) => {
-                if let Some(ts) = s.timestamp {
-                    s.offset_ns = s.original_offset_ns + (eval_time - ts) * 1_000_000;
-                } else {
-                    s.offset_ns = s.original_offset_ns;
-                }
-                walk(&mut s.expr, eval_time);
+                s.offset_ns = get_offset(
+                    eval_time,
+                    s.timestamp,
+                    s.original_offset_ns,
+                    subq_offset_ns,
+                    subq_ts,
+                );
+                let (child_offset_ns, child_ts) = match s.timestamp {
+                    Some(ts) => (s.original_offset_ns, Some(ts)),
+                    None => (subq_offset_ns + s.original_offset_ns, subq_ts),
+                };
+                walk(&mut s.expr, eval_time, child_offset_ns, child_ts);
             }
-            Expr::Paren(p) => walk(&mut p.expr, eval_time),
-            Expr::Unary(u) => walk(&mut u.expr, eval_time),
+            Expr::Paren(p) => walk(&mut p.expr, eval_time, subq_offset_ns, subq_ts),
+            Expr::Unary(u) => walk(&mut u.expr, eval_time, subq_offset_ns, subq_ts),
             Expr::Binary(b) => {
-                walk(&mut b.lhs, eval_time);
-                walk(&mut b.rhs, eval_time);
+                walk(&mut b.lhs, eval_time, subq_offset_ns, subq_ts);
+                walk(&mut b.rhs, eval_time, subq_offset_ns, subq_ts);
             }
             Expr::Aggregate(a) => {
                 if let Some(e) = &mut a.expr {
-                    walk(e, eval_time);
+                    walk(e, eval_time, subq_offset_ns, subq_ts);
                 }
                 if let Some(p) = &mut a.param {
-                    walk(p, eval_time);
+                    walk(p, eval_time, subq_offset_ns, subq_ts);
                 }
             }
             Expr::Call(c) => {
                 for arg in &mut c.args.0 {
-                    walk(arg, eval_time);
+                    walk(arg, eval_time, subq_offset_ns, subq_ts);
                 }
             }
-            Expr::StepInvariant(s) => walk(&mut s.expr, eval_time),
+            Expr::StepInvariant(s) => walk(&mut s.expr, eval_time, subq_offset_ns, subq_ts),
             _ => {}
         }
     }
-    walk(expr, _eval_time);
+    walk(expr, eval_time, 0, None);
 }
 
 fn detect_histogram_stats_decoding(expr: &mut Expr) {
