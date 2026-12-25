@@ -541,7 +541,26 @@ impl XHist {
     }
 }
 
-fn canonicalise(mut r: XResult, keep_order: bool) -> XResult {
+/// Which part of the order of a result is compared.
+#[derive(Clone, Debug, PartialEq)]
+enum Order {
+    All,
+    /// An instant `topk` or `bottomk` returns its groups in map order and the series of a group in
+    /// heap order: streamingpromql/operators/aggregations/topkbottomk/instant_query.go,
+    /// SeriesMetadata.
+    WithinGroups {
+        grouping: Vec<String>,
+        without: bool,
+    },
+    /// Series are sorted by their labels. Only info() returns several series with the same labels in
+    /// map order, one per group of info series: streamingpromql/operators/functions/info.go,
+    /// combineLabels.
+    None {
+        info: bool,
+    },
+}
+
+fn canonicalise(mut r: XResult, order: &Order) -> XResult {
     if r.error.starts_with("unexpected inner operator type for ") {
         r.error = without_pointers(&r.error);
     }
@@ -566,17 +585,26 @@ fn canonicalise(mut r: XResult, keep_order: bool) -> XResult {
         s.floats.sort_by_key(|p| p.t);
         s.hists.sort_by_key(|h| h.t);
     }
-    if !keep_order {
-        // Only info() returns several series with the same labels, one per group of info series and
-        // in map order: streamingpromql/operators/functions/info.go, combineLabels.
-        r.vector.sort_by(|a, b| {
-            let order = a.metric.cmp(&b.metric).then(a.t.cmp(&b.t));
-            order.then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
-        });
-        r.matrix.sort_by(|a, b| {
-            let order = a.metric.cmp(&b.metric);
-            order.then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
-        });
+    match order {
+        Order::All => {}
+        Order::WithinGroups { grouping, without } => r.vector.sort_by_cached_key(|s| {
+            let mut group = s.metric.clone();
+            group.retain(|name, _| {
+                grouping.contains(name) != *without && !(*without && name == "__name__")
+            });
+            group
+        }),
+        Order::None { info } => {
+            r.vector
+                .sort_by(|a, b| a.metric.cmp(&b.metric).then(a.t.cmp(&b.t)));
+            r.matrix.sort_by(|a, b| a.metric.cmp(&b.metric));
+            if *info {
+                r.vector
+                    .sort_by_cached_key(|s| (s.metric.clone(), format!("{s:?}")));
+                r.matrix
+                    .sort_by_cached_key(|s| (s.metric.clone(), format!("{s:?}")));
+            }
+        }
     }
     r
 }
@@ -791,6 +819,24 @@ impl Q {
     }
     /// Go's result order is only deterministic for the sort family and k-aggregations, whose
     /// instant-query output follows heap / sort order; everything else comes out of map iteration.
+    fn order(&self) -> Order {
+        let parsed = parse(&self.expr).ok();
+        let top = parsed.as_ref().map(without_parens);
+        if self.keeps_order() {
+            return Order::All;
+        }
+        match top {
+            Some(mimir_promql::Expr::Aggregate(a)) if self.instant && is_topk(a.op) => {
+                Order::WithinGroups {
+                    grouping: a.grouping.clone(),
+                    without: a.without,
+                }
+            }
+            top => Order::None {
+                info: top.is_some_and(calls_info),
+            },
+        }
+    }
     fn keeps_order(&self) -> bool {
         let e = self.expr.trim_start();
         let single_group = !e.contains(" by") && !e.contains("without");
@@ -801,6 +847,38 @@ impl Q {
                         .iter()
                         .any(|p| e.starts_with(p))))
     }
+}
+
+/// Parses `expr` with the options that both Go and Rust engines run with here.
+fn parse(expr: &str) -> Result<mimir_promql::Expr, String> {
+    use mimir_promql::parse::{new_parser, Options, Parser};
+    let parser = new_parser(Options {
+        enable_unquoted_utf8_names: true,
+        ..mimir_promql::promqlext::new_promql_parser_options()
+    });
+    match parser.parse_expr(expr) {
+        (Some(parsed), Ok(())) => Ok(parsed),
+        (_, error) => Err(format!("cannot parse {expr:?}: {error:?}")),
+    }
+}
+
+fn without_parens(mut expr: &mimir_promql::Expr) -> &mimir_promql::Expr {
+    while let mimir_promql::Expr::Paren(p) = expr {
+        expr = &p.expr;
+    }
+    expr
+}
+
+fn is_topk(op: mimir_promql::ItemType) -> bool {
+    matches!(
+        op,
+        mimir_promql::ItemType::TopK | mimir_promql::ItemType::BottomK
+    )
+}
+
+fn calls_info(expr: &mimir_promql::Expr) -> bool {
+    matches!(expr, mimir_promql::Expr::Call(c) if c.func.name == "info")
+        || expr.children().iter().any(calls_info)
 }
 
 fn build_mimir_storage(series: &[GenSeries]) -> Arc<MemoryStorage> {
@@ -1139,12 +1217,12 @@ fn go_stability(
     q: &Q,
     known: &XResult,
     rust: &XResult,
-    keep: bool,
+    order: &Order,
 ) -> GoStability {
     let mut stable = true;
     for _ in 0..GO_STABILITY_RUNS {
         let again = go_results(engine, series, std::slice::from_ref(q)).remove(0);
-        let again = canonicalise(again, keep);
+        let again = canonicalise(again, order);
         if again == *rust {
             return GoStability::UnstableWithRustResult;
         }
@@ -1191,35 +1269,141 @@ struct Steps {
     step_ms: i64,
 }
 
-/// Whether Go returns the series of `expr` in map order:
-/// - `count_values`: streamingpromql/operators/aggregations/count_values.go, SeriesMetadata, and
-///   vendored promql/engine.go, aggregationCountValues.
-/// - `topk` and `bottomk` with several groups: streamingpromql/operators/aggregations/topkbottomk/
-///   instant_query.go, SeriesMetadata.
-/// - Prometheus' range evaluation of anything but a plain selector: promql/engine.go, rangeEval
-///   and rangeEvalAgg assemble their result from a map of series.
-fn returns_map_order(engine: &str, expr: &mimir_promql::Expr) -> bool {
+/// Whether Go returns the series of `expr` in map order.
+///
+/// MQE:
+/// - `count_values`: streamingpromql/operators/aggregations/count_values.go, SeriesMetadata.
+/// - `topk` and `bottomk` with several groups at a single step: streamingpromql/operators/
+///   aggregations/topkbottomk/instant_query.go, SeriesMetadata. With several steps, range_query.go
+///   sorts the groups by the index of their last series, which no two groups share.
+///
+/// Prometheus, vendored promql:
+/// - `count_values` and functions over classic histograms: engine.go, aggregationCountValues, and
+///   functions.go, which ranges over signatureToMetricWithBuckets.
+/// - Over several steps, what assembles its result from a map of series: engine.go, rangeEval and
+///   the k-aggregations of rangeEvalAgg, and info.go, combineWithInfoSeries. The other aggregations,
+///   and functions of a range vector keep the order of their input. For `label_replace` and
+///   `label_join` see `MapOrderProof::merges_series`.
+fn returns_map_order(engine: &str, expr: &mimir_promql::Expr, steps: Steps) -> bool {
     use mimir_promql::{Expr, ItemType, ValueType};
     match expr {
         Expr::Aggregate(a) if a.op == ItemType::CountValues => true,
-        Expr::Aggregate(a) if engine != "prometheus" => {
-            matches!(a.op, ItemType::TopK | ItemType::BottomK)
+        Expr::Aggregate(a) if engine == "prometheus" => {
+            (is_topk(a.op) || matches!(a.op, ItemType::LimitK | ItemType::LimitRatio))
+                && !is_evaluated_at_one_step(expr, steps)
+        }
+        Expr::Aggregate(a) => {
+            is_topk(a.op)
                 && (a.without || !a.grouping.is_empty())
+                && is_evaluated_at_one_step(expr, steps)
         }
-        Expr::Aggregate(_) | Expr::Binary(_) | Expr::Call(_) => {
-            engine == "prometheus" && expr.value_type() == ValueType::Vector
-        }
+        _ if engine != "prometheus" || expr.value_type() != ValueType::Vector => false,
+        Expr::Call(c) => match c.func.name.as_str() {
+            "histogram_quantile" | "histogram_quantiles" | "histogram_fraction" => true,
+            "label_replace" | "label_join" => false,
+            _ => {
+                c.args.0.iter().all(|a| a.value_type() != ValueType::Matrix)
+                    && !is_evaluated_at_one_step(expr, steps)
+            }
+        },
+        Expr::Binary(_) => !is_evaluated_at_one_step(expr, steps),
         _ => false,
+    }
+}
+
+/// Go evaluates a step invariant expression at a single step, also in a range query:
+/// streamingpromql/planning/core/step_invariant_expression.go, ChildrenTimeRange.
+fn is_evaluated_at_one_step(expr: &mimir_promql::Expr, steps: Steps) -> bool {
+    let mut expr = expr.clone();
+    steps.end_ms - steps.start_ms < steps.step_ms
+        || mimir_streamingpromql::expression::preprocess_expr(
+            &mut expr,
+            steps.start_ms,
+            steps.end_ms,
+            steps.step_ms,
+        )
+        .is_ok_and(|()| matches!(expr, mimir_promql::Expr::StepInvariant(_)))
+}
+
+/// The names of the metrics that `explained_by_map_order` puts in place of expressions.
+const MAP_ORDERED_METRIC: &str = "map_ordered_";
+
+/// Whether `expr` is what `explained_by_map_order` puts in place of an expression. Its series stay
+/// unique, so Go keeps their order.
+fn is_replacement(expr: &mimir_promql::Expr) -> bool {
+    match expr {
+        mimir_promql::Expr::Call(c) if c.func.name == "label_replace" => match &c.args.0[0] {
+            mimir_promql::Expr::VectorSelector(v) => v.name.starts_with(MAP_ORDERED_METRIC),
+            inner => is_replacement(inner),
+        },
+        _ => false,
+    }
+}
+
+/// How many expressions below `expr` could still be replaced.
+fn replaceable_exprs(expr: &mimir_promql::Expr) -> usize {
+    use mimir_promql::Expr;
+    if is_replacement(expr) {
+        return 0;
+    }
+    usize::from(matches!(
+        expr,
+        Expr::Aggregate(_) | Expr::Binary(_) | Expr::Call(_)
+    )) + expr.children().iter().map(replaceable_exprs).sum::<usize>()
+}
+
+struct MapOrderProof<'a> {
+    engine: &'a str,
+    series: &'a [GenSeries],
+    query: &'a Q,
+}
+
+impl MapOrderProof<'_> {
+    fn part(&self, expr: &mimir_promql::Expr, steps: Steps) -> Q {
+        let pos = expr.position_range();
+        Q {
+            expr: self.query.expr[pos.start as usize..pos.end as usize].to_string(),
+            start_ms: steps.start_ms,
+            end_ms: steps.end_ms,
+            step_ms: steps.step_ms,
+            instant: false,
+            delayed: self.query.delayed,
+        }
+    }
+
+    /// `label_replace` and `label_join` return one series for each of their input, in the same order,
+    /// unless label sets collide. Prometheus then merges the series through a map: vendored
+    /// promql/engine.go, mergeSeriesWithSameLabelset.
+    fn merges_series(&self, expr: &mimir_promql::Expr, steps: Steps) -> Result<bool, String> {
+        let mimir_promql::Expr::Call(call) = expr else {
+            return Ok(false);
+        };
+        if self.engine != "prometheus"
+            || !matches!(call.func.name.as_str(), "label_replace" | "label_join")
+        {
+            return Ok(false);
+        }
+        let parts = [self.part(&call.args.0[0], steps), self.part(expr, steps)];
+        let results = go_results(self.engine, self.series, &parts);
+        for (part, result) in parts.iter().zip(&results) {
+            if result.kind != "matrix" {
+                return Err(format!("{:?} returns {:?}", part.expr, result.error));
+            }
+        }
+        Ok(results[1].matrix.len() < results[0].matrix.len())
     }
 }
 
 /// The innermost expression below `expr` that Go returns in map order, with the steps it is
 /// evaluated at.
 fn innermost_map_ordered(
-    engine: &str,
+    proof: &MapOrderProof,
     expr: &mimir_promql::Expr,
     steps: Steps,
 ) -> Result<Option<(std::ops::Range<usize>, Steps)>, String> {
+    if is_replacement(expr) {
+        return Ok(None);
+    }
     let mut child_steps = steps;
     if let mimir_promql::Expr::Subquery(s) = expr {
         if s.range_expr.is_some() || s.step_expr.is_some() || s.original_offset_expr.is_some() {
@@ -1245,11 +1429,11 @@ fn innermost_map_ordered(
         }
     }
     for child in expr.children() {
-        if let Some(found) = innermost_map_ordered(engine, &child, child_steps)? {
+        if let Some(found) = innermost_map_ordered(proof, &child, child_steps)? {
             return Ok(Some(found));
         }
     }
-    if !returns_map_order(engine, expr) {
+    if !returns_map_order(proof.engine, expr, steps) && !proof.merges_series(expr, steps)? {
         return Ok(None);
     }
     let pos = expr.position_range();
@@ -1260,7 +1444,8 @@ fn innermost_map_ordered(
 ///
 /// Evaluates each such expression on its own and compares it regardless of order, stores its
 /// result as a metric, and puts that metric in its place. Storage has one order, so once all of
-/// them are replaced Go and Rust must agree on the rest of the query exactly.
+/// them are replaced Go and Rust must agree on the rest of the query exactly. The order within the
+/// groups of `topk` and `bottomk` is not random, so it is compared before it is lost.
 fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(), String> {
     let at = |t: i64| format!("@ {}.{:03}", t / 1000, t % 1000);
     let mut q_now = q.clone();
@@ -1269,16 +1454,33 @@ fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(
         .replace("@ start()", &at(q.start_ms))
         .replace("@ end()", &at(q.end_ms));
     let mut series = series.to_vec();
+    let order = q.order();
+    let mut replaceable = usize::MAX;
     for n in 0.. {
-        let (Some(expr), Ok(())) = mimir_promql::promqlext::parse_expr(&q_now.expr) else {
-            return Err(format!("cannot parse {:?}", q_now.expr));
-        };
+        let expr = parse(&q_now.expr)?;
+        let left = replaceable_exprs(&expr);
+        if left >= replaceable {
+            return Err(format!(
+                "no progress after {n} replacements: {:?}",
+                q_now.expr
+            ));
+        }
+        replaceable = left;
         let steps = Steps {
             start_ms: q.start_ms,
             end_ms: q.end_ms,
             step_ms: q.step_ms,
         };
-        let Some((range, steps)) = innermost_map_ordered(engine, &expr, steps)? else {
+        let top = without_parens(&expr).position_range();
+        let top = top.start as usize..top.end as usize;
+        let proof = MapOrderProof {
+            engine,
+            series: &series,
+            query: &q_now,
+        };
+        let found = innermost_map_ordered(&proof, &expr, steps)?
+            .filter(|(range, _)| *range != top || !matches!(order, Order::WithinGroups { .. }));
+        let Some((range, steps)) = found else {
             if n == 0 {
                 return Err("nothing in this query is known to return map order".into());
             }
@@ -1293,17 +1495,54 @@ fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(
             delayed: q.delayed,
         };
         let go = go_results(engine, &series, std::slice::from_ref(&part)).remove(0);
-        let go = canonicalise(go, false);
-        let rust = canonicalise(rust_result(engine, &part, &sorted_series(&series)), false);
-        if go != rust || go.kind != "matrix" {
+        let go = canonicalise(go, &part.order());
+        let rust = rust_result(engine, &part, &sorted_series(&series));
+        let rust = canonicalise(rust, &part.order());
+        if go != rust {
             return Err(format!(
                 "{:?} differs on its own: {}",
                 part.expr,
                 describe_diff(&rust, &go)
             ));
         }
-        let name = format!("map_ordered_{n}");
+        if n > 0 && go.kind == "error" {
+            // The whole query fails with this error, now that its operands have one order.
+            break;
+        }
+        if go.kind != "matrix" {
+            return Err(format!("{:?} returns {:?}", part.expr, go.error));
+        }
+        let once = Q {
+            end_ms: steps.start_ms,
+            instant: true,
+            ..part.clone()
+        };
+        if let order @ Order::WithinGroups { .. } = once.order() {
+            let go = go_results(engine, &series, std::slice::from_ref(&once)).remove(0);
+            let go = canonicalise(go, &order);
+            let rust = rust_result(engine, &once, &sorted_series(&series));
+            let rust = canonicalise(rust, &order);
+            if go != rust {
+                return Err(format!(
+                    "{:?} differs within a group: {}",
+                    once.expr,
+                    describe_diff(&rust, &go)
+                ));
+            }
+        }
+        let name = format!("{MAP_ORDERED_METRIC}{n}");
+        let mut restored = std::collections::BTreeSet::new();
         for s in go.matrix {
+            let mut labels = s.metric.clone();
+            if s.drop_name {
+                labels.remove("__name__");
+            }
+            if let Some(labels) = restored.replace(labels) {
+                return Err(format!(
+                    "{:?} returns several series with the labels {labels:?}",
+                    part.expr
+                ));
+            }
             if !s.hists.is_empty() {
                 return Err(format!("{:?} returns histograms", part.expr));
             }
@@ -1334,10 +1573,10 @@ fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(
             ),
         );
     }
-    let keep = q.keeps_order();
     let go = go_results(engine, &series, std::slice::from_ref(&q_now)).remove(0);
-    let go = canonicalise(go, keep);
-    let rust = canonicalise(rust_result(engine, &q_now, &sorted_series(&series)), keep);
+    let go = canonicalise(go, &order);
+    let rust = rust_result(engine, &q_now, &sorted_series(&series));
+    let rust = canonicalise(rust, &order);
     if go == rust {
         return Ok(());
     }
@@ -1359,7 +1598,12 @@ fn crashes_go_on_empty_label_name(q: &Q, go: &XResult) -> bool {
 
 /// What Go returns with "z" as the quantile label, as if that label had no name. The query keeps
 /// its length, and so the positions in annotations. Order is not kept: "" and "z" sort differently.
-fn go_result_for_empty_label_name(engine: &str, series: &[GenSeries], q: &Q) -> XResult {
+fn go_result_for_empty_label_name(
+    engine: &str,
+    series: &[GenSeries],
+    q: &Q,
+    order: &Order,
+) -> XResult {
     let mut named = q.clone();
     named.expr = q.expr.replace(r#", "", "#, r#", "z","#);
     let mut r = go_results(engine, series, std::slice::from_ref(&named)).remove(0);
@@ -1369,7 +1613,7 @@ fn go_result_for_empty_label_name(engine: &str, series: &[GenSeries], q: &Q) -> 
             metric.insert(String::new(), quantile);
         }
     }
-    without_labels_in_error(canonicalise(r, false))
+    without_labels_in_error(canonicalise(r, order))
 }
 
 fn without_labels_in_error(mut r: XResult) -> XResult {
@@ -1398,10 +1642,10 @@ fn run_differential_on(
     let sorted = sorted_series(series);
     for (i, q) in queries.iter().enumerate() {
         tally.cases += 1;
-        let keep = q.keeps_order();
+        let order = q.order();
         let go: Vec<_> = go
             .iter()
-            .map(|(engine, results)| (*engine, canonicalise(results[i].clone(), keep)))
+            .map(|(engine, results)| (*engine, canonicalise(results[i].clone(), &order)))
             .collect();
         if go[0].1 == go[1].1 {
             tally.go_engines_agree += 1;
@@ -1411,18 +1655,22 @@ fn run_differential_on(
         }
         let mut unstable = false;
         for (engine, go) in &go {
-            let rust = canonicalise(rust_result(engine, q, &sorted), keep);
+            let rust = canonicalise(rust_result(engine, q, &sorted), &order);
             if rust == *go {
                 continue;
             }
-            if crashes_go_on_empty_label_name(q, go)
-                && without_labels_in_error(canonicalise(rust.clone(), false))
-                    == go_result_for_empty_label_name(engine, series, q)
-            {
-                tally.go_crashes += 1;
-                continue;
+            if crashes_go_on_empty_label_name(q, go) {
+                let by_labels = Order::None {
+                    info: parse(&q.expr).is_ok_and(|expr| calls_info(&expr)),
+                };
+                if without_labels_in_error(canonicalise(rust.clone(), &by_labels))
+                    == go_result_for_empty_label_name(engine, series, q, &by_labels)
+                {
+                    tally.go_crashes += 1;
+                    continue;
+                }
             }
-            let proof = match go_stability(engine, series, q, go, &rust, keep) {
+            let proof = match go_stability(engine, series, q, go, &rust, &order) {
                 GoStability::Stable => Err("Go is stable".to_string()),
                 GoStability::UnstableWithRustResult => Ok(()),
                 GoStability::UnstableWithoutRustResult => {
@@ -2524,20 +2772,161 @@ const MQE_REGRESSION_QUERIES: &[&str] = &[
     "-scalar(g @ end())",
     "-(-scalar(g))",
     // Errors of right groups that only a fill modifier evaluates.
-    "e < on(job) fill_right(1) g",
+    "sum by (job) (g{job=\"a\"}) + on(job) fill_right(0) g{job!=\"a\"}",
     "g{job=\"a\"} + on(job) fill_right(0) (g + on(job) g)",
     "topk by (job) (2, g) and limitk(1, topk by (job) (1, g))",
+    // Order within the groups, also for equal values and NaN.
+    "topk by (job) (3, g)",
+    "bottomk without (inst) (3, e or c * 0)",
+    "limitk(1, topk by (job) (2, g @ 300))",
     // Float texts.
     "sum({__name__=~\"h|nhcb\"})",
     "avg(rate({__name__=~\"h|nhcb\"}[2m]))",
     "count_values(\"v\", exp(g) * 1e10)",
-    "count_values(\"v\", h * 1e10)",
+    "count_values(\"v\", g * 0 + 101390447851464.125)",
+    "count_values(\"v\", h * 101390447851464.125)",
+    "count_values(\"v\", hi * 101390447851464.125)",
     "quantile(1000000, g)",
     "quantile(-1e-7, g)",
     "quantile(Inf, g)",
     "limit_ratio(1.0000001e7, g)",
     "quantile_over_time(-Inf, g[1m])",
 ];
+
+#[test]
+fn only_order_that_is_random_in_go_is_ignored() {
+    let q = |expr: &str, instant: bool| Q {
+        expr: expr.into(),
+        start_ms: 0,
+        end_ms: if instant { 0 } else { 300_000 },
+        step_ms: 60_000,
+        instant,
+        delayed: false,
+    };
+    let sample = |job: &str, inst: &str, value: f64| XSample {
+        metric: [("job", job), ("inst", inst)]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+        bits: value.to_bits(),
+        ..Default::default()
+    };
+    let same = |q: &Q, a: &[XSample], b: &[XSample]| {
+        let [a, b] = [a, b].map(|vector| XResult {
+            vector: vector.to_vec(),
+            ..Default::default()
+        });
+        canonicalise(a, &q.order()) == canonicalise(b, &q.order())
+    };
+
+    let (a1, a2) = (sample("a", "1", 5.0), sample("a", "2", 4.0));
+    let (b1, b2) = (sample("b", "1", 7.0), sample("b", "2", 6.0));
+    let first = [a1.clone(), a2.clone(), b1.clone(), b2.clone()];
+    let other_group_order = [b1.clone(), b2.clone(), a1.clone(), a2.clone()];
+    let other_series_order = [a2, a1, b1, b2];
+    for expr in [
+        "topk by (job) (2, g)",
+        "(bottomk(2, g) by (job))",
+        "topk without (inst) (2, g)",
+    ] {
+        assert!(same(&q(expr, true), &first, &other_group_order), "{expr}");
+        assert!(!same(&q(expr, true), &first, &other_series_order), "{expr}");
+    }
+    let expr = "topk(4, sum by (job, inst) (g))";
+    assert!(!same(&q(expr, true), &first, &other_group_order));
+
+    let duplicates = [sample("a", "1", 1.0), sample("a", "1", 2.0)];
+    let swapped = [duplicates[1].clone(), duplicates[0].clone()];
+    assert!(same(&q("-(info(g))", true), &duplicates, &swapped));
+    assert!(!same(&q("-(g_info)", true), &duplicates, &swapped));
+
+    let map_ordered_in = |engine: &str, expr: &str, instant: bool| {
+        let q = q(expr, instant);
+        let expr = parse(expr).unwrap();
+        let steps = Steps {
+            start_ms: q.start_ms,
+            end_ms: q.end_ms,
+            step_ms: q.step_ms,
+        };
+        returns_map_order(engine, &expr, steps)
+    };
+    let map_ordered = |expr: &str, instant: bool| map_ordered_in("mimir", expr, instant);
+    assert!(map_ordered("topk by (job) (2, g)", true));
+    assert!(!map_ordered("topk by (job) (2, g)", false));
+    assert!(map_ordered("topk by (job) (2, g @ 300)", false));
+    assert!(!map_ordered("topk(2, g)", true));
+    for expr in ["abs(g)", "g + c", "topk(2, g)", "info(g)"] {
+        assert!(map_ordered_in("prometheus", expr, false), "{expr}");
+        assert!(!map_ordered_in("prometheus", expr, true), "{expr}");
+    }
+    for expr in [
+        "sum by (job) (g)",
+        "rate(c[1m])",
+        "label_replace(g, \"a\", \"b\", \"c\", \"d\")",
+    ] {
+        assert!(!map_ordered_in("prometheus", expr, false), "{expr}");
+    }
+    assert!(map_ordered_in(
+        "prometheus",
+        "histogram_quantile(0.5, h)",
+        true
+    ));
+}
+
+#[test]
+fn map_order_proof_follows_prometheus() {
+    oracle_bin_ready();
+    let mut series = Vec::new();
+    for (name, inst, t) in [
+        ("a", "1", 0),
+        ("a", "2", 600_000),
+        ("b", "1", 0),
+        ("b", "2", 0),
+    ] {
+        let mut s = GenSeries::new(&[("__name__", name), ("inst", inst)]);
+        s.floats.push((t, 1.0f64.to_bits()));
+        series.push(s);
+    }
+    let q = |expr: &str| Q {
+        expr: expr.into(),
+        start_ms: 0,
+        end_ms: 900_000,
+        step_ms: 60_000,
+        instant: false,
+        delayed: false,
+    };
+    let merges = |expr: &str| {
+        let query = q(expr);
+        let steps = Steps {
+            start_ms: query.start_ms,
+            end_ms: query.end_ms,
+            step_ms: query.step_ms,
+        };
+        let proof = MapOrderProof {
+            engine: "prometheus",
+            series: &series,
+            query: &query,
+        };
+        let expr = parse(expr).unwrap();
+        proof.merges_series(&expr, steps)
+    };
+    assert_eq!(Ok(true), merges(r#"label_replace(a, "inst", "", "", "")"#));
+    assert_eq!(Ok(true), merges(r#"label_join(a, "inst", "", "nope")"#));
+    assert_eq!(Ok(false), merges(r#"label_replace(b, "x", "y", "", "")"#));
+    assert!(merges(r#"label_replace(b, "inst", "", "", "")"#).is_err());
+
+    let explain = |expr: &str| explained_by_map_order("prometheus", &series, &q(expr));
+    assert_eq!(
+        Ok(()),
+        explain(r#"limitk(1, label_replace(abs(b), "x", "y", "", ""))"#)
+    );
+    assert_eq!(
+        Ok(()),
+        explain(r#"limitk(1, label_replace(a, "inst", "", "", ""))"#)
+    );
+    assert_eq!(Ok(()), explain("limitk(1, abs(b) or utf8_指标)"));
+    let error = explain(r#"label_replace(b, "x", "y", "", "")"#).unwrap_err();
+    assert!(error.contains("nothing in this query"), "{error}");
+}
 
 fn regression_cases(exprs: &[&str]) -> Vec<Q> {
     let ranges = [
