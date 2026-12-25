@@ -1347,12 +1347,12 @@ fn returns_map_order(engine: &str, expr: &mimir_promql::Expr, steps: Steps) -> b
         Expr::Aggregate(a) if a.op == ItemType::CountValues => true,
         Expr::Aggregate(a) if engine == "prometheus" => {
             (is_topk(a.op) || matches!(a.op, ItemType::LimitK | ItemType::LimitRatio))
-                && !is_evaluated_at_one_step(expr, steps)
+                && !is_evaluated_at_one_step(engine, expr, steps)
         }
         Expr::Aggregate(a) => {
             is_topk(a.op)
                 && (a.without || !a.grouping.is_empty())
-                && is_evaluated_at_one_step(expr, steps)
+                && is_evaluated_at_one_step(engine, expr, steps)
         }
         _ if engine != "prometheus" || expr.value_type() != ValueType::Vector => false,
         Expr::Call(c) => match c.func.name.as_str() {
@@ -1360,19 +1360,27 @@ fn returns_map_order(engine: &str, expr: &mimir_promql::Expr, steps: Steps) -> b
             "label_replace" | "label_join" => false,
             _ => {
                 c.args.0.iter().all(|a| a.value_type() != ValueType::Matrix)
-                    && !is_evaluated_at_one_step(expr, steps)
+                    && !is_evaluated_at_one_step(engine, expr, steps)
             }
         },
-        Expr::Binary(_) => !is_evaluated_at_one_step(expr, steps),
+        Expr::Binary(_) => !is_evaluated_at_one_step(engine, expr, steps),
         _ => false,
     }
 }
 
 /// Go evaluates a step invariant expression at a single step, also in a range query:
 /// streamingpromql/planning/core/step_invariant_expression.go, ChildrenTimeRange.
-fn is_evaluated_at_one_step(expr: &mimir_promql::Expr, steps: Steps) -> bool {
+///
+/// MQE counts the steps. Prometheus takes its shortcuts only if the end is the start, and the end of
+/// a subquery is not aligned to its step: vendored promql/engine.go, rangeEval and subqueryTimeRange.
+fn is_evaluated_at_one_step(engine: &str, expr: &mimir_promql::Expr, steps: Steps) -> bool {
     let mut expr = expr.clone();
-    steps.end_ms - steps.start_ms < steps.step_ms
+    let has_one_step = if engine == "prometheus" {
+        steps.end_ms == steps.start_ms
+    } else {
+        steps.end_ms - steps.start_ms < steps.step_ms
+    };
+    has_one_step
         || mimir_streamingpromql::expression::preprocess_expr(
             &mut expr,
             steps.start_ms,
@@ -3385,6 +3393,13 @@ fn map_order_proof_follows_prometheus() {
     assert_eq!(Ok(()), explain("limitk(1, abs(b) or utf8_指标)"));
     let error = explain(r#"label_replace(b, "x", "y", "", "")"#).unwrap_err();
     assert!(error.contains("nothing in this query"), "{error}");
+    // Both subqueries have one step, but only the second one ends at it.
+    assert_eq!(
+        Ok(()),
+        explain("limitk(1, last_over_time(abs(b)[3m:2m] @ 180))")
+    );
+    let error = explain("limitk(1, last_over_time(abs(b)[1m:2m] @ 120))").unwrap_err();
+    assert!(error.contains("nothing in this query"), "{error}");
 }
 
 #[test]
@@ -5357,8 +5372,10 @@ fn fe_gen_cases(rng: &mut Rng, random_count: usize) -> Vec<FeCase> {
 const FE_SHARDS: usize = 4;
 const FE_SPLIT_INTERVAL: Duration = Duration::from_secs(150);
 
-struct FeReplay {
+struct FeReplay<'a> {
     desc: String,
+    case: &'a FeCase,
+    range: Option<(i64, i64, i64)>,
     request: Json,
     sharding_changes_result: bool,
     direct: Json,
@@ -5444,6 +5461,60 @@ fn fe_unordered(outcome: &Json) -> Json {
     outcome
 }
 
+/// The ranges that Go splits a range query into: querymiddleware/split_and_cache.go,
+/// splitQueryByInterval.
+fn fe_splits((start, end, step): (i64, i64, i64)) -> Vec<(i64, i64, i64)> {
+    let interval = FE_SPLIT_INTERVAL.as_millis() as i64;
+    let mut splits = Vec::new();
+    let mut from = start;
+    while from <= end {
+        let next = (from / interval + 1) * interval;
+        let mut to = next - (next - from) % step;
+        if to == next {
+            to -= step;
+        }
+        to = to.min(end);
+        if to + step == end {
+            to = end;
+        }
+        splits.push((from, to, step));
+        from = to + step;
+    }
+    splits
+}
+
+/// Go runs the splits of a query in parallel and returns the error that comes first:
+/// querymiddleware/split_and_cache.go, doRequests. So if several splits fail, each of their errors
+/// is right, although Go nearly always returns the same one.
+fn fe_fails_in_several_splits(
+    series: &[GenSeries],
+    case: &FeCase,
+    range: Option<(i64, i64, i64)>,
+    rust: &Json,
+    go: &Json,
+) -> bool {
+    let Some((start, end, step)) = range else {
+        return false;
+    };
+    if rust.get("error").is_none() || go.get("error").is_none() {
+        return false;
+    }
+    let at = |t: i64| format!("@ {}.{:03}", t / 1000, t % 1000);
+    let case = FeCase {
+        expr: case
+            .expr
+            .replace("@ start()", &at(start))
+            .replace("@ end()", &at(end)),
+        ..*case
+    };
+    let requests: Vec<Json> = fe_splits((start, end, step))
+        .into_iter()
+        .map(|split| fe_oracle_request(&fe_request(&case, Some(split))))
+        .collect();
+    let errors = fe_go_outcomes(series, &requests, true);
+    errors.contains(rust) && errors.contains(go)
+}
+
 fn fe_run(name: &str, seed: u64, random_count: usize) {
     let mut rng = Rng::new(seed);
     // The ±Inf / 1e308 edge series make sums depend on operand order, which sharding changes by design.
@@ -5469,18 +5540,21 @@ fn fe_run(name: &str, seed: u64, random_count: usize) {
     let mut replays = Vec::new();
     for case in &cases {
         let ordered = case.expr.trim_start().starts_with("sort");
-        let mut requests = vec![fe_request(case, None)];
+        let mut ranges = vec![case.range];
         if let Some((s, e, st)) = case.range {
             // Same query again (full cache hit), then a shifted, partially overlapping window.
-            requests.push(fe_request(case, None));
-            requests.push(fe_request(case, Some((s + 2 * st, e + 3 * st, st))));
+            ranges.push(case.range);
+            ranges.push(Some((s + 2 * st, e + 3 * st, st)));
         }
-        for req in &requests {
+        for range in ranges {
+            let req = &fe_request(case, range);
             let want = fe_do(&direct, req);
             let got = fe_do(&full, req);
             executed += 1;
             replays.push(FeReplay {
                 desc: format!("{:?} {} no_store={}", case.expr, req.uri(), case.no_store),
+                case,
+                range,
                 request: fe_oracle_request(req),
                 sharding_changes_result: fe_compare(&want, &got, case.exact, ordered).is_some(),
                 direct: fe_normalise(&want),
@@ -5513,7 +5587,9 @@ fn fe_run(name: &str, seed: u64, random_count: usize) {
                 go_matches |=
                     again == *rust || (go_varies && fe_unordered(&again) == fe_unordered(rust));
             }
-            if go_matches {
+            if go_matches
+                || (sharded && fe_fails_in_several_splits(&series, r.case, r.range, rust, go))
+            {
                 unstable += 1;
                 continue;
             }
@@ -5572,6 +5648,52 @@ fn fuzz_frontend_sharded_split_cached_equals_unsharded_seed_a() {
 fn fuzz_frontend_sharded_split_cached_equals_unsharded_seed_b() {
     fe_run("fe_b", 0xFE02, 60);
 }
+
+#[test]
+fn any_error_of_the_splits_is_accepted() {
+    oracle_bin_ready();
+    let mut series = Vec::new();
+    // The duplicate of the first split is gone in the second one.
+    for (inst, stale_at) in [("1", None), ("2", Some(150_000)), ("3", None)] {
+        let mut s = GenSeries::new(&[("__name__", "g"), ("inst", inst)]);
+        for t in (0..=300_000).step_by(30_000) {
+            let is_stale = stale_at.is_some_and(|at| t >= at);
+            s.floats.push((
+                t,
+                if is_stale {
+                    STALE_NAN_BITS
+                } else {
+                    1.0f64.to_bits()
+                },
+            ));
+        }
+        series.push(s);
+    }
+    let case = FeCase {
+        expr: "vector(1) * on() g".into(),
+        range: None,
+        instant_t: 0,
+        no_store: true,
+        exact: true,
+    };
+    let range = (0, 300_000, 60_000);
+    assert_eq!(
+        vec![(0, 120_000, 60_000), (180_000, 300_000, 60_000)],
+        fe_splits(range)
+    );
+    let requests: Vec<Json> = fe_splits(range)
+        .into_iter()
+        .map(|split| fe_oracle_request(&fe_request(&case, Some(split))))
+        .collect();
+    let errors = fe_go_outcomes(&series, &requests, true);
+    assert_ne!(errors[0], errors[1]);
+    let accepts =
+        |rust: &Json| fe_fails_in_several_splits(&series, &case, Some(range), rust, &errors[1]);
+    assert!(errors.iter().all(accepts), "{errors:?}");
+    assert!(!accepts(&json!({ "error": "execution: another one" })));
+    assert!(!accepts(&json!({ "status": 200, "body": {} })));
+}
+
 #[test]
 fn fuzz_frontend_float_text_vs_go() {
     oracle_bin_ready();
