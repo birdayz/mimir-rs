@@ -308,7 +308,10 @@ func w4PrometheusEngine(delayed bool) promql.QueryEngine {
 }
 
 func w4MimirEngine(delayed bool) (*streamingpromql.Engine, error) {
-	opts := streamingpromql.NewTestEngineOpts()
+	return w4MimirEngineWithOpts(streamingpromql.NewTestEngineOpts(), delayed)
+}
+
+func w4MimirEngineWithOpts(opts streamingpromql.EngineOpts, delayed bool) (*streamingpromql.Engine, error) {
 	limits := streamingpromql.NewStaticQueryLimitsProvider()
 	limits.EnableDelayedNameRemoval = delayed
 	opts.Limits = limits

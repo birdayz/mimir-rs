@@ -16,6 +16,8 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+
+	"github.com/grafana/mimir/pkg/streamingpromql"
 )
 
 type w5FloatIn struct {
@@ -201,8 +203,17 @@ func cmdPromQueryExact(input []byte) (*w5Response, error) {
 		switch req.Engine {
 		case "prometheus":
 			res, base = w5Exec(w4PrometheusEngine(q.DelayedNameRemoval), queryable, q)
-		case "mimir":
-			engine, err := w4MimirEngine(q.DelayedNameRemoval)
+		case "mimir", "mimir-flag-defaults":
+			opts := streamingpromql.NewTestEngineOpts()
+			// Pedantic mode is test-only: it panics when Go itself leaks memory accounting, which
+			// would take every other query of the batch down with it.
+			opts.Pedantic = false
+			if req.Engine == "mimir-flag-defaults" {
+				// Defaults of EngineOpts.RegisterFlags.
+				opts.EnableNarrowBinarySelectors = false
+				opts.EnablePropagateMatchers = false
+			}
+			engine, err := w4MimirEngineWithOpts(opts, q.DelayedNameRemoval)
 			if err != nil {
 				return nil, err
 			}

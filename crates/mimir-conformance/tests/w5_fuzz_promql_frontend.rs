@@ -806,11 +806,18 @@ fn build_mimir_storage(series: &[GenSeries]) -> Arc<MemoryStorage> {
     Arc::new(MemoryStorage::new(out))
 }
 
-fn rust_mimir_result(q: &Q, series: &[GenSeries]) -> XResult {
+/// The two optimization pass sets MQE runs with: the ones Go's flags enable by default, and all of
+/// them (Go `NewTestEngineOpts`). The oracle engine of the same name uses the same set.
+const MQE_ENGINES: [&str; 2] = ["mimir-flag-defaults", "mimir"];
+
+fn rust_mimir_result(engine: &str, q: &Q, series: &[GenSeries]) -> XResult {
     let storage = build_mimir_storage(series);
+    let all_passes = engine == "mimir";
     let options = MimirEngineOptions {
         lookback_delta_ms: 5 * 60 * 1000,
         enable_delayed_name_removal: q.delayed,
+        enable_narrow_binary_selectors: all_passes,
+        enable_propagate_matchers: all_passes,
         ..MimirEngineOptions::default()
     };
     let limits = QueryLimits {
@@ -1066,7 +1073,8 @@ struct Tally {
     failures: Vec<String>,
 }
 
-const GO_STABILITY_RUNS: usize = 24;
+/// Go walks a map of two entries in the less likely order one time in eight.
+const GO_STABILITY_RUNS: usize = 100;
 
 /// `oracle_bin_ready` only checks that the binary was built; this checks that its
 /// `prom-query-exact` command answers, so an incompatible oracle cannot go unnoticed.
@@ -1079,7 +1087,7 @@ fn oracle_answers_prom_query_exact() {
         instant: true,
         delayed: false,
     };
-    for engine in ["prometheus", "mimir"] {
+    for engine in ["prometheus"].into_iter().chain(MQE_ENGINES) {
         let results = go_results(engine, &[], std::slice::from_ref(&probe));
         assert_eq!(1, results.len(), "{engine}");
         assert_eq!(
@@ -1090,24 +1098,42 @@ fn oracle_answers_prom_query_exact() {
     }
 }
 
-/// Whether Go gives different results for `q` across repeated runs; `known` is a run already made.
-fn go_is_nondeterministic(
+#[derive(Clone, Copy)]
+enum GoStability {
+    Stable,
+    /// Go's result changes between runs, and one of its results is the Rust one.
+    UnstableWithRustResult,
+    UnstableWithoutRustResult,
+}
+
+/// Repeats `q` on Go to find out whether its result changes; `known` is a run already made.
+fn go_stability(
     engine: &str,
     series: &[GenSeries],
     q: &Q,
     known: &XResult,
+    rust: &XResult,
     keep: bool,
-) -> bool {
-    let first = canonicalise(known.clone(), keep);
-    (0..GO_STABILITY_RUNS).any(|_| {
+) -> GoStability {
+    let mut stable = true;
+    for _ in 0..GO_STABILITY_RUNS {
         let again = go_results(engine, series, std::slice::from_ref(q)).remove(0);
-        canonicalise(again, keep) != first
-    })
+        let again = canonicalise(again, keep);
+        if again == *rust {
+            return GoStability::UnstableWithRustResult;
+        }
+        stable &= again == *known;
+    }
+    if stable {
+        GoStability::Stable
+    } else {
+        GoStability::UnstableWithoutRustResult
+    }
 }
 
 fn run_differential(label: &str, series: &[GenSeries], queries: &[Q], tally: &mut Tally) {
     let go_prom = go_results("prometheus", series, queries);
-    let go_mimir = go_results("mimir", series, queries);
+    let go_mimir = MQE_ENGINES.map(|engine| (engine, go_results(engine, series, queries)));
     let unsorted_series = series;
     // TSDB-backed queriers hand series out sorted by label set; both Go queryables do the same.
     let mut sorted = series.to_vec();
@@ -1117,10 +1143,8 @@ fn run_differential(label: &str, series: &[GenSeries], queries: &[Q], tally: &mu
         tally.cases += 1;
         let keep = q.keeps_order();
         let gp = canonicalise(go_prom[i].clone(), keep);
-        let gm = canonicalise(go_mimir[i].clone(), keep);
         let rp = canonicalise(rust_prom_result(q, series), keep);
-        let rm = canonicalise(rust_mimir_result(q, series), keep);
-        if gp == gm {
+        if gp == canonicalise(go_mimir[0].1[i].clone(), keep) {
             tally.go_engines_agree += 1;
             if gp.kind == "error" {
                 tally.go_both_error += 1;
@@ -1131,25 +1155,25 @@ fn run_differential(label: &str, series: &[GenSeries], queries: &[Q], tally: &mu
             q.expr, q.instant, q.start_ms, q.end_ms, q.step_ms, q.delayed
         );
         let mut unstable = false;
-        if rp != gp {
-            if go_is_nondeterministic("prometheus", unsorted_series, q, &go_prom[i], keep) {
-                unstable = true;
-            } else {
-                tally.failures.push(format!(
-                    "PROM-ENGINE DIVERGENCE {desc}\n{}",
-                    describe_diff(&rp, &gp)
-                ));
+        let mut compare = |label: &str, engine: &str, rust: &XResult, go: &XResult| {
+            if rust == go {
+                return;
             }
-        }
-        if rm != gm {
-            if go_is_nondeterministic("mimir", unsorted_series, q, &go_mimir[i], keep) {
-                unstable = true;
-            } else {
-                tally.failures.push(format!(
-                    "MQE DIVERGENCE {desc}\n{}",
-                    describe_diff(&rm, &gm)
-                ));
+            let diff = format!("{desc} engine={engine}\n{}", describe_diff(rust, go));
+            match go_stability(engine, unsorted_series, q, go, rust, keep) {
+                GoStability::Stable => tally.failures.push(format!("{label} DIVERGENCE {diff}")),
+                GoStability::UnstableWithRustResult => unstable = true,
+                GoStability::UnstableWithoutRustResult => {
+                    unstable = true;
+                    eprintln!("GO UNSTABLE, RUST RESULT NOT SEEN: {label} {diff}");
+                }
             }
+        };
+        compare("PROM-ENGINE", "prometheus", &rp, &gp);
+        for (engine, go) in &go_mimir {
+            let gm = canonicalise(go[i].clone(), keep);
+            let rm = canonicalise(rust_mimir_result(engine, q, series), keep);
+            compare("MQE", engine, &rm, &gm);
         }
         if unstable {
             tally.go_nondeterministic += 1;
@@ -1765,6 +1789,120 @@ fn fuzz_promql_classic_vs_mqe_vs_go_seed_a() {
 #[test]
 fn fuzz_promql_classic_vs_mqe_vs_go_seed_b() {
     run_fuzz("seed_b", 0xB0B, 4, 80);
+}
+
+/// Queries reduced from seeds on which the Rust MQE once differed from Go, grouped by cause.
+const MQE_REGRESSION_QUERIES: &[&str] = &[
+    // Duplicate series on the "one" side of a grouped match.
+    "c - ignoring(__name__, inst) group_right(inst) sparse",
+    "g atan2 ignoring(__name__, inst) group_right(inst) c",
+    // Which series a one-to-one conflict names.
+    "c > on() c",
+    "g * on(job) sum by (job) (g)",
+    "sum by (job) (c) - on(job) e",
+    "g offset 1m == on() c{job=~\"a|b\"}",
+    // Counter reset collisions are not reported by binary operations.
+    "h - h",
+    "hi - h",
+    "h @ 123.456 + h",
+    "histogram_quantile(-1, h offset 1m - h)",
+    // Histograms without buckets, with NaN counts, or with a NaN zero bucket.
+    "nhcb * NaN",
+    "nhcb @ end() * NaN",
+    "nhcb @ start() / 0",
+    "-avg_over_time(nhcb[1m] @ start())",
+    "last_over_time((nhcb * NaN)[3m:1m])",
+    "histogram_quantile(0, h / 0)",
+    "histogram_quantile(0.5, hi / 0)",
+    "histogram_quantile(0.9, h / 0)",
+    "histogram_quantile(0, mixed * NaN)",
+    "histogram_quantile(0.9, nhcb * NaN)",
+    "histogram_fraction(0, 5, h / 0)",
+    "histogram_fraction(-1, 5, nhcb * NaN)",
+    // Label rewrites followed by a function that drops the metric name.
+    "log10(label_join(label_join(c, \"__name__\", \"\", \"job\"), \"job\", \"-\"))",
+    "deg(label_join(c, \"__name__\", \",\", \"job\", \"inst\"))",
+    "abs(label_replace({__name__=~\"g|c\"}, \"job\", \"x\", \"\", \"\"))",
+    "topk(3, label_join(g, \"__name__\", \"-\", \"nope\", \"job\")) without (job, inst)",
+    "month(g offset 1m or ignoring(inst) c)",
+    // Sample timestamps of a step invariant selector.
+    "timestamp(+g @ end())",
+    "timestamp((g @ 123.456))",
+    "timestamp(g @ start())",
+    // Position of an annotation that both an operator and its operand raise.
+    "quantile(1.5, quantile by (job) (1.5, g))",
+    "quantile(1.5, quantile_over_time(1.5, g[5m]))",
+    "topk(1, sum(h) + sum(h) > 0)",
+    // Orderings that depend on Go's sort algorithm or on a non-transitive comparison.
+    "sort_by_label_desc(e or c, \"job\", \"inst\")",
+    "sort_by_label(e or c, \"job\", \"inst\")",
+    "sort(e or c * 0)",
+    "sort_desc(e or c * 0)",
+    "quantile_over_time(0.5, e[5m])",
+    "quantile(0.5, e or c * 0 or -(g * 0))",
+    // Expressions the planner proves empty.
+    "sort(vector(time()) + on() (vector(0) == 1))",
+    "sort(vector(time()) + on() (vector(1) == 1))",
+    "sort(vector(time()) + on() (vector(0) == bool 1))",
+    "g and on() (vector(1) == 1)",
+    "g or (vector(0) == 1)",
+    "g unless (c{job=\"a\",job=\"b\"})",
+    "sort(g{job=\"b\"} ^ on(job) sum by (job) (c{job=\"c\"}))",
+    "sort(timestamp(g) < 0)",
+    "absent(rate(c{job=\"a\",job=\"b\"}[1m]))",
+    "g{job=\"a\",job!=\"a\"}",
+    // Selectors narrowed by the other side of a binary operation.
+    "avg(c) * on(job) group_left vector(2)",
+    "vector(2) unless on(job) stdvar(c)",
+    "max by (job) (c{job=\"a\"}) > ignoring(inst) quantile by (job) (2, g)",
+    "count_values(\"job\", g) + on(job) sum by (job) (c)",
+    "label_replace(g, \"job\", \"b\", \"job\", \".*\") * on(job, inst) c",
+];
+
+#[test]
+fn mqe_regression_queries_match_go() {
+    oracle_bin_ready();
+    oracle_answers_prom_query_exact();
+    let mut tally = Tally::default();
+    let ranges = [
+        (0, 0, true),
+        (300_000, 300_000, true),
+        (720_000, 720_000, true),
+        (0, 300_000, false),
+    ];
+    let queries: Vec<Q> = MQE_REGRESSION_QUERIES
+        .iter()
+        .flat_map(|expr| {
+            ranges.iter().flat_map(move |&(start_ms, end_ms, instant)| {
+                [false, true].map(|delayed| Q {
+                    expr: (*expr).to_string(),
+                    start_ms,
+                    end_ms,
+                    step_ms: 60_000,
+                    instant,
+                    delayed,
+                })
+            })
+        })
+        .collect();
+    let mut rng = Rng::new(0x4E47);
+    for d in 0..3 {
+        let series = gen_dataset(&mut rng);
+        run_differential(&format!("regression[ds{d}]"), &series, &queries, &mut tally);
+    }
+    assert_eq!(3 * queries.len(), tally.cases);
+    let failures: Vec<_> = tally
+        .failures
+        .iter()
+        .filter(|failure| failure.starts_with("MQE DIVERGENCE"))
+        .cloned()
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} divergence(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
