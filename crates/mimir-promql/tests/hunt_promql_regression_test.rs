@@ -369,7 +369,14 @@ fn p1_3_aggregation_k_checks_lt_one_before_int64_underflow() {
         }
     }
     let res = engine
-        .new_range_query(q, None, "topk((time() - 60) * 1e20, up)", 0, 120_000, 60_000)
+        .new_range_query(
+            q,
+            None,
+            "topk((time() - 60) * 1e20, up)",
+            0,
+            120_000,
+            60_000,
+        )
         .unwrap()
         .exec();
     assert!(
