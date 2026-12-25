@@ -2003,3 +2003,18 @@ fn w18_wpe_03_go_quote_matches_strconv_is_print_for_non_latin1_runes() {
     mimir_proto::compat::append_go_quote_bytes(&mut out, b"ok\xff\xe2\x80\x8b\xc3\xa9");
     assert_eq!(out, r#""ok\xff\u200bé""#);
 }
+
+/// Go's AllBucketIterator returns the zero bucket only if `ZeroCount > 0`.
+#[test]
+fn nan_zero_count_is_no_zero_bucket() {
+    let h = PromFloatHistogram {
+        zero_threshold: 0.001,
+        zero_count: f64::NAN,
+        count: f64::NAN,
+        sum: f64::NAN,
+        ..Default::default()
+    };
+    assert!(from_float_histogram_to_prom_histogram(&h)
+        .buckets
+        .is_empty());
+}
