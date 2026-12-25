@@ -462,6 +462,23 @@ pub trait IngesterPushClient: Send + Sync {
         let req = req.materialize();
         Box::pin(async move { self.push(ctx, user_id, &req, metadata).await })
     }
+
+    /// Pushes a `cortexpb.WriteRequest` serialized ahead of time (the borrowed classic fast path
+    /// builds each replica's request bytes straight from the decoded body). The default decodes
+    /// it and calls [`Self::push`]; the gRPC client sends the bytes verbatim.
+    fn push_encoded<'a>(
+        &'a self,
+        ctx: &'a RingContext,
+        user_id: &'a str,
+        body: bytes::Bytes,
+        metadata: &'a tonic::metadata::MetadataMap,
+    ) -> futures::future::BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
+        Box::pin(async move {
+            let req = <WriteRequest as prost::Message>::decode(body.as_ref())
+                .map_err(|e| Arc::new(crate::errors::MessageError(e.to_string())) as BoxDynError)?;
+            self.push(ctx, user_id, &req, metadata).await
+        })
+    }
 }
 
 /// Reference-counted view of ingester addresses with live clients.
@@ -1961,6 +1978,10 @@ pub struct Distributor {
     pub ingesters_ring: Arc<dyn PushRing>,
     pub ingester_pool: Arc<dyn IngesterPushPool>,
     pub ingester_pool_instrumented: bool,
+    /// Whether classic pushes may take the borrowed fast path
+    /// ([`crate::borrowed_classic_push`]). Always `true` in production; tests clear it to
+    /// compare against the owned path.
+    pub borrowed_classic_push_enabled: bool,
     pub distributors_ring: Option<Arc<dyn ReadLifecycler>>,
     pub healthy_instances_count: Arc<AtomicU32>,
     pub healthy_instances_in_zone_count: Arc<AtomicU32>,
@@ -2256,6 +2277,7 @@ impl DistributorBuilder {
             ingesters_ring: self.ring,
             ingester_pool: self.pool,
             ingester_pool_instrumented,
+            borrowed_classic_push_enabled: true,
             distributors_ring: self.distributors_ring,
             healthy_instances_count: healthy,
             healthy_instances_in_zone_count: healthy_zone,
@@ -3514,62 +3536,91 @@ impl Distributor {
                     initial_metadata_index,
                     serialized_size: 0,
                 };
-                let pool = Arc::clone(&pool);
-                let req_duration = req_duration.clone();
-                let remote_deadline = remote_deadline.clone();
-                let user_id = user_id.clone();
                 let serialized_size = write_request_slice_size(
                     req.request.as_ref(),
                     req.raw_timeseries.as_deref(),
                     &req.indexes,
                     req.initial_metadata_index,
                 );
-                let req = SharedPushRequest {
-                    serialized_size,
-                    ..req
-                };
-                async move {
-                    let client = pool.get_client_for_instance(&instance).await?;
-                    let (ctx, cancel) =
-                        RingContext::background().with_timeout(remote_deadline.remaining());
-                    let ctx =
-                        ctx.with_value::<PushDeadline, _>(PushDeadline(remote_deadline.instant()));
-                    let mut metadata = tonic::metadata::MetadataMap::new();
-                    metadata.insert(
-                        mimir_proto::grpcutil::METADATA_MESSAGE_SIZE,
-                        req.serialized_size
-                            .to_string()
-                            .parse()
-                            .unwrap_or_else(|_| tonic::metadata::MetadataValue::from_static("0")),
-                    );
-                    let started = std::time::Instant::now();
-                    let result = client.push_shared(&ctx, &user_id, req, &metadata).await;
-                    cancel.cancel(None);
-                    if let Some(hist) = &req_duration {
-                        let status_code = ingester_client_status_label(
-                            result
-                                .as_ref()
-                                .err()
-                                .map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
-                        );
-                        hist.with_label_values(&["/cortex.Ingester/Push", status_code.as_str()])
-                            .observe(started.elapsed().as_secs_f64());
-                    }
-
-                    match result {
-                        Ok(_) => Ok(()),
-                        Err(err) => {
-                            let wrapped = wrap_ingester_push_error(err.as_ref(), &instance.id);
-                            let wrapped = wrap_deadline_exceeded_push_error(wrapped);
-                            Err(Arc::new(SharedError(wrapped)) as BoxDynError)
-                        }
-                    }
-                }
+                push_to_ingester(
+                    Arc::clone(&pool),
+                    req_duration.clone(),
+                    remote_deadline.clone(),
+                    user_id.clone(),
+                    instance,
+                    IngesterPayload::Shared(SharedPushRequest {
+                        serialized_size,
+                        ..req
+                    }),
+                )
             },
             Some(Arc::new(|| {})),
         )
         .await
         .map_err(|err| crate::errors::wrap_push_error("send data to ingesters", err))
+    }
+}
+
+/// What one ingester receives on the classic push path.
+pub(crate) enum IngesterPayload {
+    /// The shared decoded request plus this replica's indexes (owned path).
+    Shared(SharedPushRequest),
+    /// This replica's `WriteRequest`, serialized ahead of time (borrowed fast path).
+    Encoded(bytes::Bytes),
+}
+
+/// Sends one replica's part of a push to `instance` (the per-instance body of Go's
+/// `Distributor.send`): client lookup, remote deadline, message size metadata, the
+/// `cortex_ingester_client_request_duration_seconds` observation and ingester error wrapping.
+pub(crate) async fn push_to_ingester(
+    pool: Arc<dyn IngesterPushPool>,
+    req_duration: Option<HistogramVec>,
+    remote_deadline: LazyDeadline,
+    user_id: String,
+    instance: mimir_proto::ringpb::InstanceDesc,
+    payload: IngesterPayload,
+) -> Result<(), BoxDynError> {
+    let client = pool.get_client_for_instance(&instance).await?;
+    let (ctx, cancel) = RingContext::background().with_timeout(remote_deadline.remaining());
+    let ctx = ctx.with_value::<PushDeadline, _>(PushDeadline(remote_deadline.instant()));
+    let serialized_size = match &payload {
+        IngesterPayload::Shared(req) => req.serialized_size,
+        IngesterPayload::Encoded(body) => body.len(),
+    };
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert(
+        mimir_proto::grpcutil::METADATA_MESSAGE_SIZE,
+        serialized_size
+            .to_string()
+            .parse()
+            .unwrap_or_else(|_| tonic::metadata::MetadataValue::from_static("0")),
+    );
+    let started = std::time::Instant::now();
+    let result = match payload {
+        IngesterPayload::Shared(req) => client.push_shared(&ctx, &user_id, req, &metadata).await,
+        IngesterPayload::Encoded(body) => {
+            client.push_encoded(&ctx, &user_id, body, &metadata).await
+        }
+    };
+    cancel.cancel(None);
+    if let Some(hist) = &req_duration {
+        let status_code = ingester_client_status_label(
+            result
+                .as_ref()
+                .err()
+                .map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
+        );
+        hist.with_label_values(&["/cortex.Ingester/Push", status_code.as_str()])
+            .observe(started.elapsed().as_secs_f64());
+    }
+
+    match result {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let wrapped = wrap_ingester_push_error(err.as_ref(), &instance.id);
+            let wrapped = wrap_deadline_exceeded_push_error(wrapped);
+            Err(Arc::new(SharedError(wrapped)) as BoxDynError)
+        }
     }
 }
 

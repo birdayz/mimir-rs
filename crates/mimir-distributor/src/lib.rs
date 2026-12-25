@@ -3,6 +3,7 @@
 //! Ported from github.com/grafana/mimir/pkg/distributor and
 //! github.com/grafana/mimir/pkg/costattribution.
 
+pub mod borrowed_classic_push;
 pub mod borrowed_kafka_push;
 pub mod compartments;
 pub mod costattribution;

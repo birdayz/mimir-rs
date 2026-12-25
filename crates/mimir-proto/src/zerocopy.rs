@@ -834,6 +834,38 @@ impl<'a, 's> BorrowedWriteRequest<'a, 's> {
     }
 }
 
+/// Field key (one byte for tags < 16) + length varint + payload.
+#[inline]
+fn rw1_len_delimited(len: usize) -> usize {
+    1 + prost::encoding::encoded_len_varint(len as u64) + len
+}
+
+/// Encoded `LabelPair` body length (prost omits empty `bytes` fields).
+#[inline]
+fn rw1_label_pair_len(name: &[u8], value: &[u8]) -> usize {
+    let mut n = 0;
+    if !name.is_empty() {
+        n += rw1_len_delimited(name.len());
+    }
+    if !value.is_empty() {
+        n += rw1_len_delimited(value.len());
+    }
+    n
+}
+
+/// Encoded `Sample` body length (prost omits `0.0` / `0` scalars; `-0.0 == 0.0`).
+#[inline]
+fn rw1_sample_len(s: &cortexpb::Sample) -> usize {
+    let mut n = 0;
+    if s.value != 0.0 {
+        n += 9;
+    }
+    if s.timestamp_ms != 0 {
+        n += 1 + prost::encoding::encoded_len_varint(s.timestamp_ms as u64);
+    }
+    n
+}
+
 pub struct BorrowedTimeSeriesView<'v, 'a> {
     input: &'a [u8],
     common_symbols: &'a [&'a str],
@@ -954,6 +986,67 @@ impl<'v, 'a> BorrowedTimeSeriesView<'v, 'a> {
             exemplars,
             histograms,
             created_timestamp: self.created_timestamp(),
+        }
+    }
+
+    /// Length of the RW1 `TimeSeries` message that [`Self::encode_rw1`] writes: exactly
+    /// `prost::Message::encoded_len(&self.to_owned_timeseries())`.
+    pub fn rw1_encoded_len(&self) -> usize {
+        if self.meta.exemplars.len() > 0 || self.meta.histograms.len() > 0 {
+            return prost::Message::encoded_len(&self.to_owned_timeseries());
+        }
+        let mut len = 0usize;
+        for l in self.labels() {
+            len += rw1_len_delimited(rw1_label_pair_len(l.name, l.value));
+        }
+        for s in self.samples() {
+            len += rw1_len_delimited(rw1_sample_len(s));
+        }
+        if self.meta.created_timestamp != 0 {
+            len += 1 + prost::encoding::encoded_len_varint(self.meta.created_timestamp as u64);
+        }
+        len
+    }
+
+    /// Writes this series as an RW1 `TimeSeries` message body (no field key or length prefix),
+    /// byte-identical to `prost::Message::encode_raw(&self.to_owned_timeseries(), buf)` but
+    /// without materializing it. Series carrying exemplars or histograms go through
+    /// [`Self::to_owned_timeseries`].
+    pub fn encode_rw1(&self, buf: &mut impl prost::bytes::BufMut) {
+        use prost::encoding::encode_varint;
+        if self.meta.exemplars.len() > 0 || self.meta.histograms.len() > 0 {
+            prost::Message::encode_raw(&self.to_owned_timeseries(), buf);
+            return;
+        }
+        for l in self.labels() {
+            buf.put_u8(0x0a); // field 1 (labels), length-delimited
+            encode_varint(rw1_label_pair_len(l.name, l.value) as u64, buf);
+            if !l.name.is_empty() {
+                buf.put_u8(0x0a); // LabelPair.name
+                encode_varint(l.name.len() as u64, buf);
+                buf.put_slice(l.name);
+            }
+            if !l.value.is_empty() {
+                buf.put_u8(0x12); // LabelPair.value
+                encode_varint(l.value.len() as u64, buf);
+                buf.put_slice(l.value);
+            }
+        }
+        for s in self.samples() {
+            buf.put_u8(0x12); // field 2 (samples), length-delimited
+            encode_varint(rw1_sample_len(s) as u64, buf);
+            if s.value != 0.0 {
+                buf.put_u8(0x09); // Sample.value, fixed64
+                buf.put_f64_le(s.value);
+            }
+            if s.timestamp_ms != 0 {
+                buf.put_u8(0x10); // Sample.timestamp_ms, varint
+                encode_varint(s.timestamp_ms as u64, buf);
+            }
+        }
+        if self.meta.created_timestamp != 0 {
+            buf.put_u8(0x30); // field 6 (created_timestamp), varint
+            encode_varint(self.meta.created_timestamp as u64, buf);
         }
     }
 }

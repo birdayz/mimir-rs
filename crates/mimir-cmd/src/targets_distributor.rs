@@ -1013,6 +1013,25 @@ impl IngesterPushClient for GrpcIngesterPushClient {
             .await
         })
     }
+
+    fn push_encoded<'a>(
+        &'a self,
+        ctx: &'a mimir_ring::ring::replication_set_tracker::RingContext,
+        user_id: &'a str,
+        body: bytes::Bytes,
+        metadata: &'a tonic::metadata::MetadataMap,
+    ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
+        Box::pin(async move {
+            self.execute_push(
+                ctx,
+                user_id,
+                mimir_proto::cortexpb::PreEncodedWriteRequest(body),
+                metadata,
+                |mut client, req| async move { client.push_pre_encoded(req).await },
+            )
+            .await
+        })
+    }
 }
 
 struct PooledPushClient {
