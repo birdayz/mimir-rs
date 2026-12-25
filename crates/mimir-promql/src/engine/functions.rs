@@ -3,7 +3,6 @@
 //! Complete PromQL function implementations. Range-vector functions consume
 //! the evaluator's matrix window; instant-vector functions operate per step.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use mimir_common::go_time::{go_float_to_i64, GoUtc};
@@ -941,21 +940,7 @@ fn func_sort(
     _enh: &mut EvalNodeHelper,
 ) -> (Vector, Annotations) {
     let mut out: Vec<Sample> = v[0].iter().filter(|s| s.h.is_none()).cloned().collect();
-    out.sort_by(|a, b| {
-        let (a_nan, b_nan) = (a.f.is_nan(), b.f.is_nan());
-        if a_nan {
-            if b_nan {
-                return Ordering::Equal;
-            }
-            return Ordering::Greater;
-        }
-        if b_nan {
-            return Ordering::Less;
-        }
-        a.f.partial_cmp(&b.f)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| label_cmp(&a.metric, &b.metric))
-    });
+    mimir_common::gosort::sort_by(&mut out, |a, b| b.f.is_nan() || b.f > a.f);
     (out, Annotations::new())
 }
 
@@ -966,26 +951,8 @@ fn func_sort_desc(
     _enh: &mut EvalNodeHelper,
 ) -> (Vector, Annotations) {
     let mut out: Vec<Sample> = v[0].iter().filter(|s| s.h.is_none()).cloned().collect();
-    out.sort_by(|a, b| {
-        let (a_nan, b_nan) = (a.f.is_nan(), b.f.is_nan());
-        if a_nan {
-            if b_nan {
-                return Ordering::Equal;
-            }
-            return Ordering::Greater;
-        }
-        if b_nan {
-            return Ordering::Less;
-        }
-        b.f.partial_cmp(&a.f)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| label_cmp(&a.metric, &b.metric))
-    });
+    mimir_common::gosort::sort_by(&mut out, |a, b| b.f.is_nan() || b.f < a.f);
     (out, Annotations::new())
-}
-
-fn label_cmp(a: &Labels, b: &Labels) -> Ordering {
-    a.cmp(b)
 }
 
 fn func_sort_by_label(
@@ -996,18 +963,15 @@ fn func_sort_by_label(
 ) -> (Vector, Annotations) {
     let labels = string_slice_from_args(&args.0[1..]);
     let mut out = v[0].clone();
-    out.sort_by(|a, b| {
+    mimir_common::gosort::sort_by(&mut out, |a, b| {
         for label in &labels {
             let lv1 = a.metric.get(label);
             let lv2 = b.metric.get(label);
             if lv1 != lv2 {
-                let ord = natsort_cmp(lv1, lv2);
-                if ord != CmpOrdering::Equal {
-                    return ord;
-                }
+                return natsort_compare(lv1, lv2);
             }
         }
-        label_cmp(&a.metric, &b.metric)
+        a.metric.cmp(&b.metric).is_lt()
     });
     (out, Annotations::new())
 }
@@ -1020,62 +984,57 @@ fn func_sort_by_label_desc(
 ) -> (Vector, Annotations) {
     let labels = string_slice_from_args(&args.0[1..]);
     let mut out = v[0].clone();
-    out.sort_by(|a, b| {
+    mimir_common::gosort::sort_by(&mut out, |a, b| {
         for label in &labels {
             let lv1 = a.metric.get(label);
             let lv2 = b.metric.get(label);
             if lv1 != lv2 {
-                let ord = natsort_cmp(lv1, lv2);
-                if ord != CmpOrdering::Equal {
-                    return ord.reverse();
-                }
+                return !natsort_compare(lv1, lv2);
             }
         }
-        label_cmp(&a.metric, &b.metric).reverse()
+        a.metric.cmp(&b.metric).is_gt()
     });
     (out, Annotations::new())
 }
 
-use std::cmp::Ordering as CmpOrdering;
-
-fn natsort_cmp(a: &str, b: &str) -> CmpOrdering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return CmpOrdering::Equal,
-            (None, Some(_)) => return CmpOrdering::Less,
-            (Some(_), None) => return CmpOrdering::Greater,
-            (Some(ac), Some(bc)) => {
-                if ac.is_ascii_digit() && bc.is_ascii_digit() {
-                    let mut an = String::new();
-                    let mut bn = String::new();
-                    while ai.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        an.push(ai.next().unwrap_or('0'));
-                    }
-                    while bi.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        bn.push(bi.next().unwrap_or('0'));
-                    }
-                    let ord = match (an.parse::<i64>(), bn.parse::<i64>()) {
-                        (Ok(av), Ok(bv)) => av.cmp(&bv),
-                        _ => an.cmp(&bn),
-                    };
-                    match ord {
-                        CmpOrdering::Equal => continue,
-                        other => return other,
-                    }
-                } else {
-                    match ac.cmp(&bc) {
-                        CmpOrdering::Equal => {
-                            ai.next();
-                            bi.next();
-                        }
-                        other => return other,
-                    }
-                }
-            }
+fn natsort_chunks(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for i in 1..=bytes.len() {
+        if i == bytes.len() || bytes[i].is_ascii_digit() != bytes[start].is_ascii_digit() {
+            chunks.push(&s[start..i]);
+            start = i;
         }
     }
+    chunks
+}
+
+/// Port of `Compare` in github.com/facette/natsort/natsort.go. It is not a strict weak order
+/// (`Compare("", x)` and `Compare(x, "")` are both false), so callers must sort with `gosort`.
+fn natsort_compare(a: &str, b: &str) -> bool {
+    let chunks_a = natsort_chunks(a);
+    let chunks_b = natsort_chunks(b);
+    for (i, chunk_a) in chunks_a.iter().enumerate() {
+        let Some(chunk_b) = chunks_b.get(i) else {
+            return false;
+        };
+        let equal = match (chunk_a.parse::<i64>(), chunk_b.parse::<i64>()) {
+            (Ok(a_int), Ok(b_int)) if a_int != b_int => return a_int < b_int,
+            (Ok(_), Ok(_)) => true,
+            _ => chunk_a == chunk_b,
+        };
+        if !equal {
+            return chunk_a < chunk_b;
+        }
+        if i == chunks_a.len() - 1 {
+            return true;
+        }
+        if i == chunks_b.len() - 1 {
+            return false;
+        }
+    }
+    false
 }
 
 fn string_slice_from_args(args: &[crate::ast::Expr]) -> Vec<String> {
@@ -2468,12 +2427,7 @@ fn quantile_float(q: f64, values: &mut [f64]) -> f64 {
     if q > 1.0 {
         return f64::INFINITY;
     }
-    values.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
-    });
+    mimir_common::gosort::sort_by(values, |a, b| a.is_nan() || a < b);
     let n = values.len() as f64;
     let rank = q * (n - 1.0);
     let lower_index = rank.floor().max(0.0);

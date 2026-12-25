@@ -255,6 +255,48 @@ fn at_modifier_inside_a_subquery_with_at_uses_the_offset_of_the_whole_path() {
 }
 
 #[test]
+fn sort_orders_nan_and_ties_like_go_sort_sort() {
+    let s = |values: &[f64]| {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| series("m", &[("i", &i.to_string())], &[(0, v)]))
+            .collect::<Vec<_>>()
+    };
+    let order = |values: &[f64], expr: &str| {
+        vector(instant(s(values), expr, 0))
+            .into_iter()
+            .map(|(l, _)| l.split('"').nth(3).unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    let nan = f64::NAN;
+    assert_eq!(order(&[nan, nan, nan], "sort(m)"), "210");
+    assert_eq!(order(&[nan, 1.0, nan, 1.0], "sort(m)"), "1320");
+    assert_eq!(order(&[nan, 1.0, nan, 1.0], "sort_desc(m)"), "1320");
+}
+
+#[test]
+fn sort_by_label_uses_the_facette_natsort_order() {
+    let s = || {
+        vec![
+            series("m", &[("x", "a10")], &[(0, 1.0)]),
+            series("m", &[("x", "a9")], &[(0, 2.0)]),
+            series("m", &[("y", "z")], &[(0, 3.0)]),
+        ]
+    };
+    let values = |expr: &str| {
+        vector(instant(s(), expr, 0))
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect::<Vec<_>>()
+    };
+    // natsort.Compare("", x) and natsort.Compare(x, "") are both false.
+    assert_eq!(values(r#"sort_by_label(m, "x")"#), vec![2.0, 1.0, 3.0]);
+    assert_eq!(values(r#"sort_by_label_desc(m, "x")"#), vec![3.0, 1.0, 2.0]);
+}
+
+#[test]
 fn histogram_subtraction_compacts_empty_buckets() {
     let h = hist(4.0, CounterResetHint::UnknownCounterReset, vec![1.0, 3.0]);
     let res = instant(vec![hist_series("h", &[], h, 0)], "h - h", 0);
@@ -331,6 +373,17 @@ fn histogram_sum_keeps_the_buckets_below_an_equality_comparison() {
         vec![Box::new(StorageSeries::new(labels("h", &[]), pts))];
     let v = vector(instant(s, "histogram_sum(increase(h[2m])) != -Inf", 60_000));
     assert_eq!(v[0].1, 12.999999999999998);
+}
+
+#[test]
+fn quantile_over_time_orders_signed_zeros_like_go() {
+    let s = vec![series(
+        "m",
+        &[],
+        &[(1_000, 0.0), (2_000, -0.0), (3_000, 0.0)],
+    )];
+    let v = vector(instant(s, "quantile_over_time(0.5, m[10s])", 3_000));
+    assert_eq!(v[0].1.to_bits(), (-0.0f64).to_bits());
 }
 
 #[test]
