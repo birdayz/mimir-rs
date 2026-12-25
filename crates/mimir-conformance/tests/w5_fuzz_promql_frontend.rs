@@ -1165,14 +1165,31 @@ fn run_differential(label: &str, series: &[GenSeries], queries: &[Q], tally: &mu
                 GoStability::UnstableWithRustResult => unstable = true,
                 GoStability::UnstableWithoutRustResult => {
                     unstable = true;
-                    eprintln!("GO UNSTABLE, RUST RESULT NOT SEEN: {label} {diff}");
+                    let order_only =
+                        canonicalise(rust.clone(), false) == canonicalise(go.clone(), false);
+                    eprintln!(
+                        "GO UNSTABLE, RUST RESULT NOT SEEN (order only: {order_only}): {label} {diff}"
+                    );
                 }
             }
         };
         compare("PROM-ENGINE", "prometheus", &rp, &gp);
         for (engine, go) in &go_mimir {
             let gm = canonicalise(go[i].clone(), keep);
-            let rm = canonicalise(rust_mimir_result(engine, q, series), keep);
+            let rm = std::panic::catch_unwind(|| rust_mimir_result(engine, q, series))
+                .unwrap_or_else(|payload| {
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                        .unwrap_or_default();
+                    XResult {
+                        kind: "error".into(),
+                        error: format!("panic: {message}"),
+                        ..Default::default()
+                    }
+                });
+            let rm = canonicalise(rm, keep);
             compare("MQE", engine, &rm, &gm);
         }
         if unstable {
@@ -1819,6 +1836,7 @@ const MQE_REGRESSION_QUERIES: &[&str] = &[
     "histogram_quantile(0.9, nhcb * NaN)",
     "histogram_fraction(0, 5, h / 0)",
     "histogram_fraction(-1, 5, nhcb * NaN)",
+    "count_values(\"v\", nhcb @ start() / 0)",
     // Label rewrites followed by a function that drops the metric name.
     "log10(label_join(label_join(c, \"__name__\", \"\", \"job\"), \"job\", \"-\"))",
     "deg(label_join(c, \"__name__\", \",\", \"job\", \"inst\"))",
