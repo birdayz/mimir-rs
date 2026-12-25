@@ -1289,7 +1289,9 @@ mod tests {
         struct BlockingIndexStore {
             inner: Arc<object_store::memory::InMemory>,
             entered: Arc<Notify>,
-            release: Arc<Notify>,
+            /// Closed to let the downloads continue. Unlike a notification, a download that waits later
+            /// sees it as well.
+            release: Arc<tokio::sync::Semaphore>,
         }
 
         impl std::fmt::Display for BlockingIndexStore {
@@ -1327,7 +1329,7 @@ mod tests {
             ) -> object_store::Result<GetResult> {
                 if !options.head && location.as_ref().ends_with("/index") {
                     self.entered.notify_waiters();
-                    self.release.notified().await;
+                    let _ = self.release.acquire().await;
                 }
                 self.inner.get_opts(location, options).await
             }
@@ -1375,7 +1377,7 @@ mod tests {
         std::fs::create_dir_all(&prepare).unwrap();
 
         let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
         let store = Arc::new(BlockingIndexStore {
             inner: Arc::new(object_store::memory::InMemory::new()),
             entered: Arc::clone(&entered),
@@ -1508,7 +1510,7 @@ mod tests {
         assert_eq!(resp_429.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(gauge_val(&reg), Some(1.0));
 
-        release.notify_waiters();
+        release.close();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while gauge_val(&reg) != Some(0.0) {
             assert!(
