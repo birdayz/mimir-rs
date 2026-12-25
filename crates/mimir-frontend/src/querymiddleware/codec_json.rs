@@ -466,7 +466,7 @@ fn write_histogram(out: &mut Vec<u8>, histogram: Option<&FloatHistogram>) -> Res
         return Err(format!("invalid native histogram schema {}", h.schema));
     }
     let custom = histogram_model::is_custom_buckets_schema(h.schema);
-    if custom && (!h.negative_spans.is_empty() || h.zero_count != 0.0) {
+    if custom && (!h.negative_spans.is_empty() || h.zero_count > 0.0) {
         return Err("unexpected negative or zero bucket in custom histogram".to_string());
     }
     let spans = |source: &[mimir_proto::cortexpb::BucketSpan], count: usize| {
@@ -2262,7 +2262,7 @@ mod legacy {
             return Err(format!("invalid native histogram schema {}", h.schema));
         }
         let custom = histogram_model::is_custom_buckets_schema(h.schema);
-        if custom && (!h.negative_spans.is_empty() || h.zero_count != 0.0) {
+        if custom && (!h.negative_spans.is_empty() || h.zero_count > 0.0) {
             return Err("unexpected negative or zero bucket in custom histogram".to_string());
         }
         let spans = |source: &[mimir_proto::cortexpb::BucketSpan], count: usize| {
@@ -2949,6 +2949,38 @@ mod tests {
             )),
             Err("missing native histogram".to_string())
         );
+    }
+
+    #[test]
+    fn nan_zero_count_is_no_zero_bucket() {
+        let custom = FloatHistogram {
+            count: f64::NAN,
+            sum: f64::NAN,
+            schema: -53,
+            zero_count: f64::NAN,
+            custom_values: vec![1.0, 5.0],
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 3,
+            }],
+            positive_buckets: vec![f64::NAN; 3],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        write_histogram(&mut out, Some(&custom)).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"count":"NaN","sum":"NaN","buckets":[[3,"-Inf","1","NaN"],[0,"1","5","NaN"],[0,"5","+Inf","NaN"]]}"#
+        );
+
+        let exponential = FloatHistogram {
+            zero_count: f64::NAN,
+            ..histogram()
+        };
+        let mut out = Vec::new();
+        write_histogram(&mut out, Some(&exponential)).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("NaN"), "{out}");
     }
 
     #[test]

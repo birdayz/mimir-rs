@@ -1677,7 +1677,7 @@ pub fn from_float_histogram_to_prom_histogram(h: &PromFloatHistogram) -> PromSam
             buckets.push(b);
         }
     }
-    if h.zero_count != 0.0 && h.schema != cortexpb::NATIVE_HISTOGRAMS_WITH_CUSTOM_BUCKETS_SCHEMA {
+    if h.zero_count > 0.0 && h.schema != cortexpb::NATIVE_HISTOGRAMS_WITH_CUSTOM_BUCKETS_SCHEMA {
         buckets.push(PromHistogramBucket {
             boundaries: 3,
             lower: -h.zero_threshold,
