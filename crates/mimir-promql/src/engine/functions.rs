@@ -2099,7 +2099,12 @@ fn instant_value(
             }
         }
         (Some(_), Some(_)) => {
-            let mut result_h = ss[1].sample.h.clone().unwrap_or_default();
+            let mut result_h = ss[1]
+                .sample
+                .h
+                .as_ref()
+                .map(FloatHistogram::copy)
+                .unwrap_or_default();
             if is_rate
                 && (result_h.counter_reset_hint == CounterResetHint::GaugeType
                     || ss[0]

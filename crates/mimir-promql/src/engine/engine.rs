@@ -2101,6 +2101,7 @@ impl Evaluator {
                 f.f = -f.f;
             }
             for h in &mut s.histograms {
+                h.h = h.h.copy();
                 h.h.mul(-1.0);
             }
         }
