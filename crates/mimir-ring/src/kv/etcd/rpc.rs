@@ -182,7 +182,7 @@ impl Rpc {
                 let idx = (first + offset) % self.peers.len();
                 let peer = &self.peers[idx];
                 let peer_deadline = (now + self.dial).min(deadline);
-                let (generation, chan) =
+                let (generation, chan, _) =
                     match tokio::time::timeout_at(peer_deadline, peer.channel()).await {
                         Ok(Ok(ch)) => ch,
                         Ok(Err(e)) => {
@@ -301,6 +301,10 @@ impl Rpc {
 
     /// Callers guarantee `*dispatched < max_dispatched`; every request handed to the transport
     /// is charged before its outcome is known.
+    ///
+    /// A repeatable RPC has no deadline of its own, like in clientv3: it waits for a ready
+    /// connection and then for the answer, as long as keepalive finds the connection alive. Callers
+    /// stop it by dropping the future.
     async fn dispatch<Q, A>(
         &self,
         path: &'static str,
@@ -321,14 +325,18 @@ impl Rpc {
                 let idx = (first + offset) % self.peers.len();
                 let peer = &self.peers[idx];
                 let timeout = self.request_timeout();
-                let (generation, chan) = match tokio::time::timeout(timeout, peer.channel()).await {
-                    Ok(Ok(ch)) => ch,
-                    Ok(Err(e)) => {
-                        tracing::warn!(path, err = %e, "etcd connection failed");
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
+                if repeatable {
+                    peer.drop_closed_channel();
+                }
+                let (generation, chan, mut link) =
+                    match tokio::time::timeout(timeout, peer.channel()).await {
+                        Ok(Ok(ch)) => ch,
+                        Ok(Err(e)) => {
+                            tracing::warn!(path, err = %e, "etcd connection failed");
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
                 let deadline = tokio::time::Instant::now() + timeout;
                 let mut client = grpc(chan, UNARY_MAX_RECV);
                 match tokio::time::timeout_at(deadline, client.ready()).await {
@@ -343,6 +351,16 @@ impl Rpc {
                         continue;
                     }
                 }
+                if repeatable
+                    && !matches!(
+                        tokio::time::timeout_at(deadline, link.ready()).await,
+                        Ok(true)
+                    )
+                {
+                    peer.invalidate_channel(generation);
+                    tracing::warn!(path, "etcd did not accept the connection");
+                    continue;
+                }
                 *dispatched += 1;
                 let exhausted = *dispatched >= self.max_dispatched;
                 let call = client.unary(
@@ -350,12 +368,21 @@ impl Rpc {
                     PathAndQuery::from_static(path),
                     ProstCodec::default(),
                 );
-                match tokio::time::timeout_at(deadline, call).await {
-                    Ok(Ok(resp)) => {
+                let outcome = if repeatable {
+                    tokio::select! {
+                        biased;
+                        result = call => Some(result),
+                        () = link.lost() => None,
+                    }
+                } else {
+                    tokio::time::timeout_at(deadline, call).await.ok()
+                };
+                match outcome {
+                    Some(Ok(resp)) => {
                         self.current.store(idx, Ordering::Relaxed);
                         return Ok(resp.into_inner());
                     }
-                    Ok(Err(e)) if is_transport_error(&e) => {
+                    Some(Err(e)) if is_transport_error(&e) => {
                         peer.invalidate_channel(generation);
                         // etcd may have applied a mutation whose response was lost: never replay
                         // it. Repeatable RPCs retry like client/v3's retry interceptor, bounded.
@@ -364,19 +391,23 @@ impl Rpc {
                         }
                         tracing::warn!(path, err = %e, "etcd transport error");
                     }
-                    Ok(Err(e)) if repeatable && e.code() == Code::Unavailable => {
+                    Some(Err(e)) if repeatable && e.code() == Code::Unavailable => {
                         if exhausted {
                             return Err(e.into());
                         }
                         response_error = Some(e);
                     }
-                    Ok(Err(e)) => return Err(e.into()),
-                    Err(_) => {
-                        let e = Status::deadline_exceeded("etcd request timed out");
-                        if !repeatable || exhausted {
+                    Some(Err(e)) => return Err(e.into()),
+                    None if repeatable => {
+                        peer.invalidate_channel(generation);
+                        let e = Status::unavailable("etcd connection closed without an answer");
+                        if exhausted {
                             return Err(e.into());
                         }
-                        response_error = Some(e);
+                        tracing::warn!(path, err = %e, "etcd transport error");
+                    }
+                    None => {
+                        return Err(Status::deadline_exceeded("etcd request timed out").into());
                     }
                 }
             }
@@ -398,7 +429,7 @@ impl Rpc {
         let peer = &self.peers[idx];
         let timed_out = || Box::new(Status::deadline_exceeded("etcd watch open timed out"));
         let deadline = tokio::time::Instant::now() + self.request_timeout();
-        let (generation, chan) = tokio::time::timeout_at(deadline, peer.channel())
+        let (generation, chan, _) = tokio::time::timeout_at(deadline, peer.channel())
             .await
             .map_err(|_| timed_out())?
             .map_err(|e| Status::unavailable(e.to_string()))?;

@@ -707,13 +707,19 @@ fn ha_tracker_service(
                 loop {
                     tokio::select! {
                         _ = ctx.canceled() => break,
-                        _ = update.tick() => tracker.update_kv_store_all(now_ms()).await,
+                        _ = update.tick() => tokio::select! {
+                            _ = ctx.canceled() => break,
+                            () = tracker.update_kv_store_all(now_ms()) => {}
+                        },
                         _ = cleanup.tick() => {
                             tracker.cleanup_runs.inc();
                             let deadline = SystemTime::now()
                                 .checked_sub(HA_TRACKER_DELETION_TIMEOUT)
                                 .unwrap_or(UNIX_EPOCH);
-                            tracker.cleanup_old_replicas(system_time_ms(deadline)).await;
+                            tokio::select! {
+                                _ = ctx.canceled() => break,
+                                () = tracker.cleanup_old_replicas(system_time_ms(deadline)) => {}
+                            }
                         }
                     }
                 }
@@ -3264,6 +3270,85 @@ mod tests {
         ))
         .unwrap();
         assert!(ha.enable_ha_tracker);
+    }
+
+    // Go passes the service context to the KV calls of the HA tracker loop, so shutdown ends them.
+    #[tokio::test]
+    async fn ha_tracker_service_stops_while_the_kv_store_does_not_answer() {
+        use mimir_distributor::ha_tracker::{HATrackerConfig, HaTrackerLimitsConfig};
+        use mimir_ring::kv::{ha_replica::ReplicaDesc, CasFn, KvClient, KvError};
+        use mimir_ring::kv::{WatchKeyFn, WatchPrefixFn};
+        use std::any::Any;
+
+        #[derive(Default)]
+        struct SilentCas(tokio::sync::Notify);
+        impl KvClient for SilentCas {
+            fn list<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, KvError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn get<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<Box<dyn Any + Send + Sync>>, KvError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), KvError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn cas<'a>(&'a self, _: &'a str, _: CasFn) -> BoxFuture<'a, Result<(), KvError>> {
+                self.0.notify_one();
+                Box::pin(std::future::pending())
+            }
+            fn watch_key<'a>(
+                &'a self,
+                _: &'a str,
+                _: ServiceContext,
+                _: WatchKeyFn,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn watch_prefix<'a>(
+                &'a self,
+                _: &'a str,
+                _: ServiceContext,
+                _: WatchPrefixFn,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let kv = Arc::new(SilentCas::default());
+        let tracker = Arc::new(DefaultHaTracker::new(
+            HATrackerConfig::default(),
+            Arc::new(HaTrackerLimitsConfig::default()),
+            Arc::clone(&kv) as Arc<dyn KvClient>,
+            None,
+        ));
+        let svc = ha_tracker_service(Arc::clone(&tracker), Duration::from_millis(10));
+        let limit = Duration::from_secs(10);
+        svc.start_async(ServiceContext::background()).await.unwrap();
+        tokio::time::timeout(limit, svc.await_running())
+            .await
+            .unwrap()
+            .unwrap();
+        let elected = ReplicaDesc {
+            replica: "r".into(),
+            ..Default::default()
+        };
+        tracker.update_cache("u", "c", &elected);
+        let now = now_ms();
+        tracker
+            .check_replica("u", "c", "r", now, now)
+            .await
+            .unwrap();
+        tokio::time::timeout(limit, kv.0.notified())
+            .await
+            .expect("no CAS was started");
+        svc.stop_async();
+        tokio::time::timeout(limit, svc.await_terminated())
+            .await
+            .expect("shutdown waits for the KV store")
+            .unwrap();
     }
 
     // cmdapp P1-9 / cmdapp P1-4: streaming chunks buffer flag + default, and the Kafka writer for
