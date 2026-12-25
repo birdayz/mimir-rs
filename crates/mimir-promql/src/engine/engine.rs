@@ -2729,6 +2729,9 @@ impl Evaluator {
         let input = into_matrix(input)?;
         match op {
             ItemType::TopK | ItemType::BottomK | ItemType::LimitK => {
+                if fp.max_value < 1.0 {
+                    return Ok((Value::Matrix(Vec::new()), warnings));
+                }
                 if fp.has_any_nan {
                     return Err(EngineError::InvalidQuery(
                         "Parameter value is NaN".to_string(),
@@ -2746,16 +2749,24 @@ impl Evaluator {
                         super::value::format_go_float(fp.max_value)
                     )));
                 }
-                if fp.max_value < 1.0 {
-                    return Ok((Value::Matrix(Vec::new()), warnings));
-                }
             }
             ItemType::LimitRatio => {
+                if fp.max_value == 0.0 && fp.min_value == 0.0 {
+                    return Ok((Value::Matrix(Vec::new()), warnings));
+                }
                 if fp.has_any_nan {
                     return Err(EngineError::InvalidQuery("Ratio value is NaN".to_string()));
                 }
-                if fp.max_value == 0.0 && fp.min_value == 0.0 {
-                    return Ok((Value::Matrix(Vec::new()), warnings));
+                let pos = a
+                    .param
+                    .as_deref()
+                    .map(|p| p.position_range())
+                    .unwrap_or_default();
+                if fp.max_value > 1.0 {
+                    warnings.add(annotations::invalid_ratio_warning(fp.max_value, 1.0, pos));
+                }
+                if fp.min_value < -1.0 {
+                    warnings.add(annotations::invalid_ratio_warning(fp.min_value, -1.0, pos));
                 }
             }
             ItemType::Quantile => {
@@ -2831,7 +2842,6 @@ impl Evaluator {
                         &mut k_series,
                         ts,
                         &mut warnings,
-                        a.param.as_deref(),
                         a.pos_range,
                     )?;
                     let added = matrix_total_samples(&result) - prev_samples;
@@ -3232,46 +3242,8 @@ impl Evaluator {
         k_series: &mut HashMap<usize, usize>,
         ts: i64,
         warnings: &mut Annotations,
-        param_expr: Option<&Expr>,
         agg_pos: PositionRange,
     ) -> Result<(), EngineError> {
-        if matches!(op, ItemType::TopK | ItemType::BottomK | ItemType::LimitK) {
-            if param.is_nan() {
-                return Err(EngineError::InvalidQuery(
-                    "Parameter value is NaN".to_string(),
-                ));
-            }
-            if param <= MIN_INT64_F64 {
-                return Err(EngineError::InvalidQuery(format!(
-                    "Scalar value {} underflows int64",
-                    super::value::format_go_float(param)
-                )));
-            }
-            if param >= MAX_INT64_F64 {
-                return Err(EngineError::InvalidQuery(format!(
-                    "Scalar value {} overflows int64",
-                    super::value::format_go_float(param)
-                )));
-            }
-            if param < 1.0 {
-                return Ok(());
-            }
-        }
-        if op == ItemType::LimitRatio {
-            if param.is_nan() {
-                return Err(EngineError::InvalidQuery("Ratio value is NaN".to_string()));
-            }
-            if param > 1.0 {
-                if let Some(pos) = param_expr.map(|e| e.position_range()) {
-                    warnings.add(annotations::invalid_ratio_warning(param, 1.0, pos));
-                }
-            }
-            if param < -1.0 {
-                if let Some(pos) = param_expr.map(|e| e.position_range()) {
-                    warnings.add(annotations::invalid_ratio_warning(param, -1.0, pos));
-                }
-            }
-        }
         let ratio = param.clamp(-1.0, 1.0);
         if op == ItemType::LimitRatio && param == 0.0 {
             return Ok(());
@@ -5507,8 +5479,8 @@ impl FParams {
                 series: None,
                 const_value: 0.0,
                 is_constant: false,
-                min_value: f64::MAX,
-                max_value: -f64::MAX,
+                min_value: 0.0,
+                max_value: 0.0,
                 has_any_nan: false,
                 index: 0,
             });
@@ -5521,9 +5493,9 @@ impl FParams {
             return Ok(Self {
                 series: None,
                 const_value: 0.0,
-                is_constant,
-                min_value: f64::MAX,
-                max_value: -f64::MAX,
+                is_constant: false,
+                min_value: 0.0,
+                max_value: 0.0,
                 has_any_nan: false,
                 index: 0,
             });
@@ -5551,8 +5523,8 @@ impl FParams {
             });
         }
         for f in &series.floats {
-            min_value = min_value.min(f.f);
-            max_value = max_value.max(f.f);
+            min_value = mimir_common::math_util::go_min(min_value, f.f);
+            max_value = mimir_common::math_util::go_max(max_value, f.f);
             if f.f.is_nan() {
                 has_any_nan = true;
             }
