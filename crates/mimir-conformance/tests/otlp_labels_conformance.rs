@@ -7,7 +7,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use mimir_cmd::mimir_distributor::otel::{
-    otel_metrics_to_series_and_metadata, otlp, ConversionOptions,
+    otel_metrics_to_series_and_metadata, otlp, parse_otlp_json, ConversionOptions,
 };
 use mimir_conformance::oracle::invoke_oracle;
 use mimir_proto::compat::LabelAdapter;
@@ -37,7 +37,9 @@ struct Series {
 
 #[derive(Deserialize)]
 struct Response {
+    json: String,
     from_protobuf: Vec<Series>,
+    from_json: Vec<Series>,
 }
 
 struct Rng(u64);
@@ -158,17 +160,22 @@ fn assert_same_as_go(md: &otlp::MetricsData, opts: &ConversionOptions) -> usize 
         },
     )
     .unwrap();
-    let go = go.from_protobuf;
-    let rust = rust_series(md, opts);
-    let differs: Vec<_> = rust
-        .iter()
-        .zip(&go)
-        .filter(|(rust, go)| rust != go)
-        .take(5)
-        .collect();
-    assert!(differs.is_empty(), "(rust, go): {differs:#?}");
-    assert_eq!(rust.len(), go.len());
-    go.len()
+    let from_json = parse_otlp_json(&B64.decode(&go.json).unwrap()).unwrap();
+    for (format, md, go) in [
+        ("protobuf", md, &go.from_protobuf),
+        ("json", &from_json, &go.from_json),
+    ] {
+        let rust = rust_series(md, opts);
+        let differs: Vec<_> = rust
+            .iter()
+            .zip(go)
+            .filter(|(rust, go)| rust != go)
+            .take(5)
+            .collect();
+        assert!(differs.is_empty(), "{format}, (rust, go): {differs:#?}");
+        assert_eq!(rust.len(), go.len(), "{format}");
+    }
+    go.from_json.len()
 }
 
 #[test]

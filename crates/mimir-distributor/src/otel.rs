@@ -758,7 +758,7 @@ fn parse_any_value_json(value: &JsonValue) -> Result<otlp::AnyValue, String> {
             .unwrap_or_default();
         otlp::AnyValueValue::KvlistValue(otlp::KeyValueList { values })
     } else if let Some(v) = obj.get("bytesValue").and_then(JsonValue::as_str) {
-        otlp::AnyValueValue::BytesValue(decode_hex_or_base64(v))
+        otlp::AnyValueValue::BytesValue(decode_base64(v))
     } else {
         return Ok(otlp::AnyValue { value: None });
     };

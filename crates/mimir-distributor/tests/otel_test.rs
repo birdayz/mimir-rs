@@ -900,3 +900,25 @@ fn strings_and_bytes_in_array_attributes_are_encoded_like_go() {
     assert_eq!(array(BytesValue(vec![])).as_string(), "[null]");
     assert_eq!(array(BytesValue(vec![255])).as_string(), r#"["/w=="]"#);
 }
+
+// Upstream: pdata internal/json/iterator.go::ReadFloat64, ReadBytes
+#[test]
+fn json_doubles_and_bytes_are_read_like_go() {
+    let md = otel::parse_otlp_json(
+        br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"h","histogram":{
+        "aggregationTemporality":2,"dataPoints":[{"timeUnixNano":"1000000000","count":"0",
+        "bucketCounts":["0","0","0"],"explicitBounds":[3.994404806917373e-11,999999999999999900000],
+        "attributes":[{"key":"bytes","value":{"bytesValue":"abcd"}}]}]}}]}]}]}"#,
+    )
+    .unwrap();
+    let out = otel_metrics_to_series_and_metadata(&md, &ConversionOptions::default());
+    assert_eq!(
+        label_values(&out, "le"),
+        [
+            "0.00000000003994404806917373",
+            "999999999999999900000",
+            "+Inf"
+        ]
+    );
+    assert!(label_values(&out, "bytes").iter().all(|v| v == "abcd"));
+}
