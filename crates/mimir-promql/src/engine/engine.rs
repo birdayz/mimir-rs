@@ -4466,37 +4466,7 @@ impl Evaluator {
                         s.metric = drop_metadata_labels(&s.metric);
                     }
                 }
-                let mut merged: Matrix = Vec::with_capacity(mat.len());
-                let mut index: HashMap<u64, usize> = HashMap::new();
-                for mut s in mat.drain(..) {
-                    let h = s.metric.hash();
-                    if let Some(&i) = index.get(&h) {
-                        let existing = &mut merged[i];
-                        if existing
-                            .floats
-                            .iter()
-                            .any(|p| s.floats.iter().any(|q| q.t == p.t))
-                            || existing
-                                .histograms
-                                .iter()
-                                .any(|p| s.histograms.iter().any(|q| q.t == p.t))
-                            || existing
-                                .floats
-                                .iter()
-                                .any(|p| s.histograms.iter().any(|q| q.t == p.t))
-                        {
-                            return Err(duplicate_labelset_error());
-                        }
-                        existing.floats.append(&mut s.floats);
-                        existing.histograms.append(&mut s.histograms);
-                        existing.floats.sort_by_key(|p| p.t);
-                        existing.histograms.sort_by_key(|p| p.t);
-                    } else {
-                        index.insert(h, merged.len());
-                        merged.push(s);
-                    }
-                }
-                Ok(Value::Matrix(merged))
+                Ok(Value::Matrix(merge_series_with_same_labelset(mat)?))
             }
             Value::Vector(mut vec) => {
                 for s in &mut vec {
@@ -5367,9 +5337,7 @@ fn merge_series_with_same_labelset(matrix: Matrix) -> Result<Matrix, EngineError
             let ft = series.floats[fi].t;
             let ht = series.histograms[hi].t;
             if ft == ht {
-                return Err(EngineError::InvalidQuery(
-                    "vector cannot contain metrics with the same labelset".to_string(),
-                ));
+                return Err(duplicate_labelset_error());
             } else if ft < ht {
                 fi += 1;
             } else {
