@@ -8,7 +8,8 @@
 //! - `unicode_classes_agree_with_go` checks every `\p{..}` class at every boundary of every class.
 //! - `random_queries_agree_with_go_ingester` sends the same generated requests to a Go and a Rust
 //!   ingester process holding the same series in compacted blocks and in the head, over every read
-//!   RPC that takes matchers, and compares the complete responses.
+//!   RPC that takes matchers, and compares the complete responses. Where Go's matcher contradicts
+//!   `regexp`, Rust may answer like a Go ingester that matches with `regexp`; also counted.
 //!
 //! `MATCHER_FUZZ_SEED`, `MATCHER_FUZZ_PATTERNS` and `MATCHER_FUZZ_QUERIES` scale a run up.
 
@@ -1090,12 +1091,78 @@ async fn blocks_loaded(http: &reqwest::Client, port: u16) -> f64 {
         .sum()
 }
 
+fn matchers_mut(q: &mut Query) -> Vec<&mut ingesterpb::LabelMatcher> {
+    let sets = match q {
+        Query::Stream(r) => return r.matchers.iter_mut().collect(),
+        Query::NamesAndValues(r) => return r.matchers.iter_mut().collect(),
+        Query::Cardinality(r) => return r.matchers.iter_mut().collect(),
+        Query::ActiveSeries(r) => return r.matchers.iter_mut().collect(),
+        Query::LabelNames(r) => r.matchers.as_mut_slice(),
+        Query::LabelValues(r) => r.matchers.as_mut_slice(),
+        Query::Metrics(r) => r.matchers_set.as_mut_slice(),
+    };
+    sets.iter_mut().flat_map(|s| &mut s.matchers).collect()
+}
+
+/// Whether `rust` is what Go answers once every regex on which its matcher contradicts the standard
+/// library `regexp` is replaced by the list of the label values that `regexp` matches.
+async fn agrees_with_std_not_go(
+    go: &mut IngesterClient<Channel>,
+    q: &Query,
+    rust: &Answer,
+) -> bool {
+    let mut q = q.clone();
+    let mut replaced = false;
+    for m in matchers_mut(&mut q) {
+        if m.r#type != ingesterpb::MatchType::RegexMatch as i32
+            && m.r#type != ingesterpb::MatchType::RegexNoMatch as i32
+        {
+            continue;
+        }
+        // The empty value stands for series without the label.
+        let mut values = vec![String::new()];
+        for (name, value) in (0..SERIES).flat_map(series_labels) {
+            if name == m.name {
+                values.push(value);
+            }
+        }
+        values.sort();
+        values.dedup();
+        let request = RegexFuzzRequest {
+            seed: 0,
+            samples: 0,
+            inputs: &values,
+            patterns: std::slice::from_ref(&m.value),
+        };
+        let checked: RegexFuzzResponse = invoke_oracle("regex-fuzz-check", &request).unwrap();
+        let case = &checked.cases[0];
+        if !case.error.is_empty() || case.matches == case.std_matches {
+            continue;
+        }
+        let bits = B64.decode(&case.std_matches).unwrap();
+        let matched: Vec<String> = values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bits[i / 8] >> (i % 8) & 1 == 1)
+            .map(|(_, v)| regex_escape(v))
+            .collect();
+        m.value = if matched.is_empty() {
+            "no such value".into()
+        } else {
+            matched.join("|")
+        };
+        replaced = true;
+    }
+    replaced && answer(go, &q).await == *rust
+}
+
 #[derive(Default)]
 struct Tally {
     asked: [usize; RPCS.len()],
     non_empty: [usize; RPCS.len()],
     errors: usize,
     bad: [usize; RPCS.len()],
+    agrees_with_std_not_go: usize,
     samples: Vec<String>,
 }
 
@@ -1173,7 +1240,9 @@ fn random_queries_agree_with_go_ingester() {
                     t.asked[rpc] += 1;
                     t.errors += usize::from(matches!(g, Answer::Error(..)));
                     t.non_empty[rpc] += usize::from(!g.is_empty());
-                    if g != r {
+                    if g != r && agrees_with_std_not_go(&mut go, &q, &r).await {
+                        t.agrees_with_std_not_go += 1;
+                    } else if g != r {
                         t.bad[rpc] += 1;
                         if t.samples.len() < 4 {
                             t.samples.push(format!(
@@ -1196,9 +1265,13 @@ fn random_queries_agree_with_go_ingester() {
                 sum.bad[i] += t.bad[i];
             }
             sum.errors += t.errors;
+            sum.agrees_with_std_not_go += t.agrees_with_std_not_go;
             sum.samples.extend(t.samples);
         }
-        println!("seed={seed} blocks={} errors={}", last.0, sum.errors);
+        println!(
+            "seed={seed} blocks={} errors={} agrees_with_std_not_go={}",
+            last.0, sum.errors, sum.agrees_with_std_not_go
+        );
         for (i, rpc) in RPCS.iter().enumerate() {
             println!(
                 "{rpc}: asked={} non_empty={} mismatches={}",
