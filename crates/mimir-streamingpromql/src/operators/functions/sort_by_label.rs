@@ -42,71 +42,58 @@ impl SortByLabel {
         }
     }
 
-    fn cmp_metadata(&self, a: &Labels, b: &Labels) -> std::cmp::Ordering {
+    fn less(&self, a: &Labels, b: &Labels) -> bool {
+        self.less_inner(a, b) != self.descending
+    }
+
+    fn less_inner(&self, a: &Labels, b: &Labels) -> bool {
         for label in &self.labels {
-            let v1 = a.get(label);
-            let v2 = b.get(label);
-            if v1 == v2 {
-                continue;
-            }
-            let ord = natural_cmp(v1, v2);
-            if ord != std::cmp::Ordering::Equal {
-                return if self.descending { ord.reverse() } else { ord };
+            let (v1, v2) = (a.get(label), b.get(label));
+            if v1 != v2 {
+                return natsort_compare(v1, v2);
             }
         }
-        let ord = Labels::compare(a, b).cmp(&0);
-        if self.descending {
-            ord.reverse()
-        } else {
-            ord
-        }
+        Labels::compare(a, b) < 0
     }
 }
 
 fn chunkify(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut start = 0;
-    let mut in_digits = bytes.first().is_some_and(u8::is_ascii_digit);
-    for (i, b) in bytes.iter().enumerate() {
-        let digit = b.is_ascii_digit();
-        if digit != in_digits {
-            out.push(&s[start..i]);
-            start = i;
-            in_digits = digit;
-        }
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
+    s.as_bytes()
+        .chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit())
+        .scan(0, |start, chunk| {
+            let end = *start + chunk.len();
+            let chunk = &s[*start..end];
+            *start = end;
+            Some(chunk)
+        })
+        .collect()
 }
 
-fn cmp_numeric_chunk(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_trim = a.trim_start_matches('0');
-    let b_trim = b.trim_start_matches('0');
-    a_trim
-        .len()
-        .cmp(&b_trim.len())
-        .then_with(|| a_trim.cmp(b_trim))
-}
-
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let ca = chunkify(a);
-    let cb = chunkify(b);
-    for (chunk_a, chunk_b) in ca.iter().zip(cb.iter()) {
-        let a_is_digits = chunk_a.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        let b_is_digits = chunk_b.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        let ord = if a_is_digits && b_is_digits {
-            cmp_numeric_chunk(chunk_a, chunk_b)
-        } else {
-            chunk_a.cmp(chunk_b)
+/// `natsort.Compare` from github.com/facette/natsort. This is not a strict weak order (an empty
+/// string precedes nothing and nothing precedes it), so results depend on Go's sort algorithm.
+fn natsort_compare(a: &str, b: &str) -> bool {
+    let chunks_a = chunkify(a);
+    let chunks_b = chunkify(b);
+    for (i, chunk_a) in chunks_a.iter().enumerate() {
+        let Some(chunk_b) = chunks_b.get(i) else {
+            return false;
         };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
+        let equal = match (chunk_a.parse::<i64>(), chunk_b.parse::<i64>()) {
+            (Ok(a), Ok(b)) if a != b => return a < b,
+            (Ok(_), Ok(_)) => true,
+            _ => chunk_a == chunk_b,
+        };
+        if !equal {
+            return chunk_a < chunk_b;
+        }
+        if i == chunks_a.len() - 1 {
+            return true;
+        }
+        if i == chunks_b.len() - 1 {
+            return false;
         }
     }
-    ca.len().cmp(&cb.len())
+    false
 }
 
 impl Operator for SortByLabel {
@@ -149,11 +136,9 @@ impl crate::types::operator::SeriesOperator for SortByLabel {
     ) -> Result<Vec<SeriesMetadata>, Error> {
         let mut metadata = self.inner.series_metadata(matchers, tracker)?;
         let mut indexes: Vec<usize> = (0..metadata.len()).collect();
-        let descending = self.descending;
-        let labels = self.labels.clone();
-        let this = &*self;
-        indexes.sort_by(|&i, &j| this.cmp_metadata(&metadata[i].labels, &metadata[j].labels));
-        let _ = (descending, labels);
+        mimir_common::gosort::sort_by(&mut indexes, |&i, &j| {
+            self.less(&metadata[i].labels, &metadata[j].labels)
+        });
         let mut sorted_metadata: Vec<SeriesMetadata> = Vec::with_capacity(metadata.len());
         for &i in &indexes {
             sorted_metadata.push(std::mem::take(&mut metadata[i]));

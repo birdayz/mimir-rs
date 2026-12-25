@@ -1101,7 +1101,7 @@ impl HPointRingBufferView {
         for point in head.iter().chain(tail) {
             combined.push(HPoint {
                 t: point.t,
-                h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
+                h: point.h.as_ref().map(|h| Arc::new((**h).copy())),
             });
         }
         Ok(combined)
@@ -1116,7 +1116,7 @@ impl HPointRingBufferView {
         for point in head.iter().chain(tail) {
             combined.push(HPoint {
                 t: point.t,
-                h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
+                h: point.h.as_ref().map(|h| Arc::new((**h).copy())),
             });
         }
         Ok(combined)

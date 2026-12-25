@@ -82,12 +82,12 @@ impl Operator for QuantileAggregation {
     fn finalize(
         &mut self,
     ) -> Result<(crate::types::stats::OperatorEvaluationStats, Annotations), Error> {
-        let (stats, mut annotations) = crate::types::stats::finalize_and_combine(vec![
+        let (stats, child) = crate::types::stats::finalize_and_combine(vec![
             &mut self.aggregation,
             self.param.as_mut(),
         ])?;
-        annotations.merge(&self.annotations);
-        Ok((stats, annotations))
+        self.annotations.merge(&child);
+        Ok((stats, self.annotations.clone()))
     }
 }
 

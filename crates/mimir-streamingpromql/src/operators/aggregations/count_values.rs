@@ -100,11 +100,7 @@ impl CountValues {
         if value == f64::NEG_INFINITY {
             return "-Inf".to_string();
         }
-        let mut text = value.to_string();
-        if text.ends_with(".0") {
-            text.truncate(text.len() - 2);
-        }
-        text
+        mimir_common::go_float::shortest(value)
     }
 
     fn histogram_value(histogram: &mimir_tsdb::chunkenc::FloatHistogram) -> String {

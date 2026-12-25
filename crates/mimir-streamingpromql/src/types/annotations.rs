@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use mimir_common::logging::go_format_float_v;
 use mimir_promql::posrange::PositionRange;
 
 #[derive(Clone, Debug)]
@@ -341,11 +342,11 @@ pub fn new_mixed_exponential_custom_histograms_warning(
     metric_name: &str,
     pos: PositionRange,
 ) -> Annotation {
-    let mut message = MIXED_EXPONENTIAL_CUSTOM_HISTOGRAMS.to_string();
-    if !metric_name.is_empty() {
-        message.push_str(&format!(" for metric name {metric_name:?}"));
-    }
-    with_position(message, pos, AnnotationKind::Warning)
+    with_position(
+        format!("{MIXED_EXPONENTIAL_CUSTOM_HISTOGRAMS} for metric name {metric_name:?}"),
+        pos,
+        AnnotationKind::Warning,
+    )
 }
 
 pub fn new_histogram_ignored_in_aggregation_info(
@@ -372,7 +373,7 @@ pub fn new_histogram_ignored_in_mixed_range_info(
 
 pub fn new_invalid_quantile_warning(q: f64, pos: PositionRange) -> Annotation {
     with_position(
-        format!("{INVALID_QUANTILE}, got {}", go_g(q)),
+        format!("{INVALID_QUANTILE}, got {}", go_format_float_v(q)),
         pos,
         AnnotationKind::Warning,
     )
@@ -380,7 +381,11 @@ pub fn new_invalid_quantile_warning(q: f64, pos: PositionRange) -> Annotation {
 
 pub fn new_invalid_ratio_warning(q: f64, to: f64, pos: PositionRange) -> Annotation {
     with_position(
-        format!("{INVALID_RATIO}, got {}, capping to {}", go_g(q), go_g(to)),
+        format!(
+            "{INVALID_RATIO}, got {}, capping to {}",
+            go_format_float_v(q),
+            go_format_float_v(to)
+        ),
         pos,
         AnnotationKind::Warning,
     )
@@ -440,7 +445,10 @@ pub fn new_possible_non_counter_info(metric_name: &str, pos: PositionRange) -> A
 
 pub fn new_invalid_integral_strategy_warning(strategy: f64, pos: PositionRange) -> Annotation {
     with_position(
-        format!("{INVALID_INTEGRAL_STRATEGY}, got {}", go_g(strategy)),
+        format!(
+            "{INVALID_INTEGRAL_STRATEGY}, got {}",
+            go_format_float_v(strategy)
+        ),
         pos,
         AnnotationKind::Warning,
     )
@@ -598,8 +606,8 @@ impl AnnotationDetail for HistogramQuantileDetail {
         let end = format_unix_seconds(self.max_ts);
         format!(
             "{base}, from buckets {} to {}, with a max diff of {:.2}, over {} samples from {} to {} ({})",
-            go_g(self.min_bucket),
-            go_g(self.max_bucket),
+            go_format_float_v(self.min_bucket),
+            go_format_float_v(self.max_bucket),
             self.max_diff,
             self.count + 1,
             start,
@@ -768,13 +776,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         year += 1;
     }
     (year, month as u32, day as u32)
-}
-
-fn go_g(value: f64) -> String {
-    if value == 0.0 {
-        return "0".to_string();
-    }
-    format!("{value}")
 }
 
 pub type Error = crate::types::operator::Error;

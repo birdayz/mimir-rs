@@ -596,7 +596,7 @@ pub(crate) fn format_go_g(v: f64) -> String {
     if v == 0.0 {
         return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
     }
-    let sci = format!("{v:e}");
+    let sci = mimir_common::go_float::shortest_exp(v);
     let Some((mant, exp_str)) = sci.split_once('e') else {
         return sci;
     };

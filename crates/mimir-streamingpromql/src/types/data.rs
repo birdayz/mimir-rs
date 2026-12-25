@@ -96,7 +96,7 @@ impl InstantVectorSeriesData {
         for point in &self.histograms {
             histograms.push(HPoint {
                 t: point.t,
-                h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
+                h: point.h.as_ref().map(|h| Arc::new((**h).copy())),
             });
         }
         Ok(Self { floats, histograms })
@@ -284,7 +284,7 @@ impl<'a> HSlices<'a> {
         for point in self.0.iter().chain(self.1) {
             combined.push(HPoint {
                 t: point.t,
-                h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
+                h: point.h.as_ref().map(|h| Arc::new((**h).copy())),
             });
         }
         Ok(combined)
@@ -471,7 +471,7 @@ pub fn append_hpoint_copies(
     for point in src {
         dest.push(HPoint {
             t: point.t,
-            h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
+            h: point.h.as_ref().map(|h| Arc::new((**h).copy())),
         });
     }
     Ok(())

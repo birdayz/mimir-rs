@@ -5,10 +5,12 @@
 
 use std::time::Duration;
 
+use mimir_promql::engine::durations::DurationVisitor;
 use mimir_promql::lex::ItemType as LexItemType;
 use mimir_promql::posrange::PositionRange;
 use mimir_promql::{Expr, ItemType, ValueType, VectorMatchCardinality, VectorMatching};
 
+use crate::optimize::plan::core_passes;
 use crate::planning::core::{
     label_matcher_from_prometheus, AggregateExpression, BinaryExpression, DataLabelSelector,
     DeduplicateAndMerge, DropName, EvaluationRoot, FunctionCall, MatrixSelector, NumberLiteral,
@@ -360,134 +362,6 @@ struct PreprocessResult {
     should_wrap: bool,
 }
 
-fn evaluate_duration_expr(
-    expr: &Expr,
-    step_seconds: f64,
-    range_seconds: f64,
-) -> Result<f64, String> {
-    match expr {
-        Expr::NumberLiteral(n) => Ok(n.val),
-        Expr::Duration(d) => {
-            let lhs = d
-                .lhs
-                .as_deref()
-                .map(|e| evaluate_duration_expr(e, step_seconds, range_seconds))
-                .transpose()?
-                .unwrap_or(0.0);
-            let rhs = d
-                .rhs
-                .as_deref()
-                .map(|e| evaluate_duration_expr(e, step_seconds, range_seconds))
-                .transpose()?
-                .unwrap_or(0.0);
-            match d.op {
-                ItemType::Step => Ok(step_seconds),
-                ItemType::Range => Ok(range_seconds),
-                ItemType::MinOf => Ok(if lhs > rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::MaxOf => Ok(if lhs < rhs || lhs.is_nan() { rhs } else { lhs }),
-                ItemType::Add => Ok(if d.lhs.is_none() { rhs } else { lhs + rhs }),
-                ItemType::Sub => Ok(if d.lhs.is_none() { -rhs } else { lhs - rhs }),
-                ItemType::Mul => Ok(lhs * rhs),
-                ItemType::Div => {
-                    if rhs == 0.0 {
-                        Err("division by zero".to_string())
-                    } else {
-                        Ok(lhs / rhs)
-                    }
-                }
-                ItemType::Mod => {
-                    if rhs == 0.0 {
-                        Err("modulo by zero".to_string())
-                    } else {
-                        Ok(lhs % rhs)
-                    }
-                }
-                ItemType::Pow => Ok(mimir_common::math_util::pow(lhs, rhs)),
-                other => Err(format!("unexpected duration expression operator {other}")),
-            }
-        }
-        _ => Err("unexpected duration expression type".to_string()),
-    }
-}
-
-fn evaluate_duration(
-    expr: &Expr,
-    allowed_negative: bool,
-    step_seconds: f64,
-    range_seconds: f64,
-) -> Result<i64, String> {
-    let duration = evaluate_duration_expr(expr, step_seconds, range_seconds)?;
-    if duration.is_nan() || duration.is_infinite() {
-        return Err("duration is NaN or infinite".to_string());
-    }
-    if duration <= 0.0 && !allowed_negative {
-        return Err("duration must be greater than 0".to_string());
-    }
-    let limit = i64::MAX as f64 / 1e9;
-    if duration > limit || duration < -limit {
-        return Err("duration is out of range".to_string());
-    }
-    Ok((duration * 1000.0) as i64 * 1_000_000)
-}
-
-fn evaluate_duration_expressions(
-    expr: &mut Expr,
-    step_seconds: f64,
-    range_seconds: f64,
-) -> Result<(), String> {
-    match expr {
-        Expr::VectorSelector(v) => {
-            if let Some(offset) = &v.original_offset_expr {
-                v.original_offset_ns =
-                    evaluate_duration(offset, true, step_seconds, range_seconds)?;
-            }
-        }
-        Expr::MatrixSelector(m) => {
-            if let Some(range) = &m.range_expr {
-                m.range_ns = evaluate_duration(range, false, step_seconds, range_seconds)?;
-            }
-            evaluate_duration_expressions(&mut m.vector_selector, step_seconds, range_seconds)?;
-        }
-        Expr::Subquery(s) => {
-            if let Some(offset) = &s.original_offset_expr {
-                s.original_offset_ns =
-                    evaluate_duration(offset, true, step_seconds, range_seconds)?;
-            }
-            if let Some(range) = &s.range_expr {
-                s.range_ns = evaluate_duration(range, false, step_seconds, range_seconds)?;
-            }
-            if let Some(step) = &s.step_expr {
-                s.step_ns = evaluate_duration(step, false, step_seconds, range_seconds)?;
-            }
-            evaluate_duration_expressions(&mut s.expr, step_seconds, range_seconds)?;
-        }
-        Expr::Aggregate(a) => {
-            if let Some(inner) = &mut a.expr {
-                evaluate_duration_expressions(inner, step_seconds, range_seconds)?;
-            }
-            if let Some(param) = &mut a.param {
-                evaluate_duration_expressions(param, step_seconds, range_seconds)?;
-            }
-        }
-        Expr::Binary(b) => {
-            evaluate_duration_expressions(&mut b.lhs, step_seconds, range_seconds)?;
-            evaluate_duration_expressions(&mut b.rhs, step_seconds, range_seconds)?;
-        }
-        Expr::Call(c) => {
-            for arg in &mut c.args.0 {
-                evaluate_duration_expressions(arg, step_seconds, range_seconds)?;
-            }
-        }
-        Expr::Paren(p) => evaluate_duration_expressions(&mut p.expr, step_seconds, range_seconds)?,
-        Expr::Unary(u) => evaluate_duration_expressions(&mut u.expr, step_seconds, range_seconds)?,
-        Expr::StepInvariant(s) => {
-            evaluate_duration_expressions(&mut s.expr, step_seconds, range_seconds)?
-        }
-        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Duration(_) => {}
-    }
-    Ok(())
-}
-
 /// Rewrites calls to start(), end(), range(), and step() into number literals,
 /// since their values are constant for a given query execution.
 /// Ported from Prometheus' foldQueryContextFunctions in promql/engine.go.
@@ -552,11 +426,11 @@ pub fn preprocess_expr(
     step_ms: i64,
 ) -> Result<(), String> {
     fold_query_context_functions(expr, start_ms, end_ms, step_ms);
-    evaluate_duration_expressions(
-        expr,
-        step_ms as f64 / 1000.0,
-        (end_ms - start_ms) as f64 / 1000.0,
-    )?;
+    DurationVisitor::new(
+        Duration::from_millis(step_ms.max(0) as u64),
+        Duration::from_millis((end_ms - start_ms).max(0) as u64),
+    )
+    .visit(expr)?;
     let result = preprocess_expr_helper(expr, start_ms, end_ms, step_ms)?;
     if result.should_wrap {
         *expr = Expr::StepInvariant(Box::new(mimir_promql::StepInvariantExpr {
@@ -1076,10 +950,30 @@ pub fn node_from_expr(expr: &Expr, time_range: QueryTimeRange) -> Result<Box<dyn
                 args,
             };
             if c.func.name == "timestamp" && node.args.len() == 1 {
-                if let Some(v) = node.args[0].as_any().downcast_ref::<VectorSelector>() {
-                    let mut v = v.clone();
-                    v.details.return_sample_timestamps = true;
-                    node.args[0] = Box::new(v);
+                let step_invariant = node.args[0]
+                    .as_any()
+                    .downcast_ref::<StepInvariantExpression>()
+                    .and_then(|s| s.inner.as_deref());
+                let selector = step_invariant
+                    .unwrap_or(node.args[0].as_ref())
+                    .as_any()
+                    .downcast_ref::<VectorSelector>()
+                    .cloned();
+                if let Some(mut selector) = selector {
+                    let is_step_invariant = step_invariant.is_some();
+                    selector.details.return_sample_timestamps = true;
+                    node.args[0] = Box::new(selector);
+                    if is_step_invariant {
+                        return Ok(Box::new(StepInvariantExpression {
+                            node_id: 0,
+                            details: Default::default(),
+                            inner: Some(Box::new(DeduplicateAndMerge {
+                                node_id: 0,
+                                details: Default::default(),
+                                inner: Some(Box::new(node)),
+                            })),
+                        }));
+                    }
                 }
             }
             let result_type = c.func.return_type;
@@ -1589,349 +1483,6 @@ fn apply_skip_histogram_decoding(
     node
 }
 
-fn has_exact_name_matcher_proto(
-    matchers: &[mimir_proto::streamingpromqlpb::core::LabelMatcher],
-) -> bool {
-    matchers.iter().any(|m| {
-        m.name == mimir_tsdb::labels::METRIC_NAME
-            && m.r#type == mimir_tsdb::matcher::MatchType::Equal as i64
-    })
-}
-
-fn is_label_modifying_function_proto(func: i32) -> bool {
-    use mimir_proto::streamingpromqlpb::functions::Function as F;
-    func == F::FUNCTION_LABEL_REPLACE as i32
-        || func == F::FUNCTION_LABEL_JOIN as i32
-        || func == F::FUNCTION_HISTOGRAM_QUANTILES as i32
-        || func == F::FUNCTION_INFO as i32
-}
-
-fn are_series_unique_drop_name_proto(node: &dyn Node, path_delta: i32) -> bool {
-    match node.node_type() {
-        NodeType::VectorSelector => {
-            let exact = node
-                .as_any()
-                .downcast_ref::<VectorSelector>()
-                .is_some_and(|v| has_exact_name_matcher_proto(&v.details.matchers));
-            let dedupe_needed = if exact { 0 } else { 1 } + path_delta;
-            dedupe_needed <= 0
-        }
-        NodeType::MatrixSelector => {
-            let exact = node
-                .as_any()
-                .downcast_ref::<MatrixSelector>()
-                .is_some_and(|m| has_exact_name_matcher_proto(&m.details.matchers));
-            let dedupe_needed = if exact { 0 } else { 1 } + path_delta;
-            dedupe_needed <= 0
-        }
-        NodeType::FunctionCall => {
-            let delta = node
-                .as_any()
-                .downcast_ref::<FunctionCall>()
-                .map_or(0, |fc| {
-                    i32::from(is_label_modifying_function_proto(fc.details.function))
-                });
-            (0..node.child_count()).all(|idx| {
-                node.child(idx)
-                    .is_none_or(|c| are_series_unique_drop_name_proto(c, path_delta + delta))
-            })
-        }
-        NodeType::BinaryExpression => (0..node.child_count()).all(|idx| {
-            node.child(idx)
-                .is_none_or(|c| are_series_unique_drop_name_proto(c, path_delta + 1))
-        }),
-        NodeType::DeduplicateAndMerge => (0..node.child_count()).all(|idx| {
-            node.child(idx)
-                .is_none_or(|c| are_series_unique_drop_name_proto(c, path_delta - 1))
-        }),
-        _ => (0..node.child_count()).all(|idx| {
-            node.child(idx)
-                .is_none_or(|c| are_series_unique_drop_name_proto(c, path_delta))
-        }),
-    }
-}
-
-fn can_eliminate_dedup_delayed(node: &dyn Node) -> bool {
-    use mimir_proto::streamingpromqlpb::core::BinaryOperation as B;
-    match node.node_type() {
-        NodeType::BinaryExpression => node
-            .as_any()
-            .downcast_ref::<BinaryExpression>()
-            .is_some_and(|b| b.details.op != B::BINARY_LOR as i32),
-        NodeType::FunctionCall => {
-            let Some(fc) = node.as_any().downcast_ref::<FunctionCall>() else {
-                return false;
-            };
-            if is_label_modifying_function_proto(fc.details.function) {
-                return false;
-            }
-            fc.args
-                .iter()
-                .all(|arg| can_eliminate_dedup_delayed(arg.as_ref()))
-        }
-        NodeType::DropName => are_series_unique_drop_name_proto(node, 0),
-        _ => true,
-    }
-}
-
-fn can_eliminate_dedup_immediate(node: &dyn Node) -> bool {
-    use mimir_proto::streamingpromqlpb::core::BinaryOperation as B;
-    match node.node_type() {
-        NodeType::VectorSelector => node
-            .as_any()
-            .downcast_ref::<VectorSelector>()
-            .is_some_and(|v| has_exact_name_matcher_proto(&v.details.matchers)),
-        NodeType::MatrixSelector => node
-            .as_any()
-            .downcast_ref::<MatrixSelector>()
-            .is_some_and(|m| has_exact_name_matcher_proto(&m.details.matchers)),
-        NodeType::FunctionCall => {
-            let Some(fc) = node.as_any().downcast_ref::<FunctionCall>() else {
-                return false;
-            };
-            if is_label_modifying_function_proto(fc.details.function) {
-                return false;
-            }
-            fc.args
-                .iter()
-                .all(|arg| can_eliminate_dedup_immediate(arg.as_ref()))
-        }
-        NodeType::Subquery | NodeType::UnaryExpression | NodeType::StepInvariantExpression => {
-            node.child(0).is_some_and(can_eliminate_dedup_immediate)
-        }
-        NodeType::DeduplicateAndMerge | NodeType::AggregateExpression => true,
-        NodeType::BinaryExpression => {
-            let Some(b) = node.as_any().downcast_ref::<BinaryExpression>() else {
-                return false;
-            };
-            if b.details.op == B::BINARY_LOR as i32 {
-                return false;
-            }
-            let lhs_t = b.lhs.as_deref().and_then(|n| n.result_type().ok());
-            let rhs_t = b.rhs.as_deref().and_then(|n| n.result_type().ok());
-            let is_vec_scalar = lhs_t != rhs_t
-                && (lhs_t == Some(mimir_promql::ValueType::Scalar)
-                    || rhs_t == Some(mimir_promql::ValueType::Scalar));
-            !is_vec_scalar
-        }
-        _ => false,
-    }
-}
-
-fn apply_eliminate_deduplicate_and_merge(
-    mut node: Box<dyn Node>,
-    delayed_name_removal: bool,
-    eliminated: &mut usize,
-) -> Box<dyn Node> {
-    let children: Vec<Box<dyn Node>> = (0..node.child_count())
-        .filter_map(|idx| {
-            node.child(idx).map(|c| {
-                apply_eliminate_deduplicate_and_merge(
-                    c.clone_box(),
-                    delayed_name_removal,
-                    eliminated,
-                )
-            })
-        })
-        .collect();
-    let _ = node.set_children(children);
-
-    if node.node_type() == NodeType::DeduplicateAndMerge {
-        if let Some(inner) = node.child(0) {
-            let can_elim = if delayed_name_removal {
-                can_eliminate_dedup_delayed(inner)
-            } else {
-                can_eliminate_dedup_immediate(inner)
-            };
-            if can_elim {
-                *eliminated += 1;
-                return inner.clone_box();
-            }
-        }
-    }
-    node
-}
-
-fn has_conflicting_eq_matchers_proto(
-    matchers: &[mimir_proto::streamingpromqlpb::core::LabelMatcher],
-) -> bool {
-    let mut eq_values: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    for m in matchers {
-        if m.r#type == mimir_tsdb::matcher::MatchType::Equal as i64 {
-            if let Some(prev) = eq_values.insert(m.name.as_str(), m.value.as_str()) {
-                if prev != m.value.as_str() {
-                    return true;
-                }
-            }
-        }
-    }
-    for m in matchers {
-        if m.r#type == mimir_tsdb::matcher::MatchType::NotEqual as i64 {
-            if let Some(&eq_val) = eq_values.get(m.name.as_str()) {
-                if eq_val == m.value.as_str() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn apply_remove_statically_empty_expressions(
-    mut node: Box<dyn Node>,
-    modified: &mut bool,
-) -> Box<dyn Node> {
-    let children: Vec<Box<dyn Node>> = (0..node.child_count())
-        .filter_map(|idx| {
-            node.child(idx)
-                .map(|c| apply_remove_statically_empty_expressions(c.clone_box(), modified))
-        })
-        .collect();
-    let _ = node.set_children(children);
-
-    match node.node_type() {
-        NodeType::VectorSelector => {
-            if let Some(vs) = node.as_any().downcast_ref::<VectorSelector>() {
-                if has_conflicting_eq_matchers_proto(&vs.details.matchers) {
-                    *modified = true;
-                    return Box::new(crate::planning::core::NoOp {
-                        node_id: 0,
-                        details: mimir_proto::streamingpromqlpb::core::NoOpDetails {
-                            matrix_selector: false,
-                        },
-                    });
-                }
-            }
-        }
-        NodeType::MatrixSelector => {
-            if let Some(ms) = node.as_any().downcast_ref::<MatrixSelector>() {
-                if has_conflicting_eq_matchers_proto(&ms.details.matchers) {
-                    *modified = true;
-                    return Box::new(crate::planning::core::NoOp {
-                        node_id: 0,
-                        details: mimir_proto::streamingpromqlpb::core::NoOpDetails {
-                            matrix_selector: true,
-                        },
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
-    node
-}
-
-fn collect_created_labels_proto(node: &dyn Node, out: &mut std::collections::BTreeSet<String>) {
-    use mimir_proto::streamingpromqlpb::core::AggregationOperation as A;
-    use mimir_proto::streamingpromqlpb::functions::Function as F;
-    match node.node_type() {
-        NodeType::FunctionCall => {
-            if let Some(fc) = node.as_any().downcast_ref::<FunctionCall>() {
-                if (fc.details.function == F::FUNCTION_LABEL_REPLACE as i32
-                    || fc.details.function == F::FUNCTION_LABEL_JOIN as i32)
-                    && fc.args.len() > 1
-                {
-                    if let Some(s) = fc.args[1]
-                        .as_any()
-                        .downcast_ref::<crate::planning::core::StringLiteral>()
-                    {
-                        out.insert(s.details.value.clone());
-                    }
-                }
-            }
-        }
-        NodeType::AggregateExpression => {
-            if let Some(agg) = node.as_any().downcast_ref::<AggregateExpression>() {
-                if agg.details.op == A::AGGREGATION_COUNT_VALUES as i32 {
-                    if let Some(param) = agg.param.as_deref() {
-                        if let Some(s) = param
-                            .as_any()
-                            .downcast_ref::<crate::planning::core::StringLiteral>()
-                        {
-                            out.insert(s.details.value.clone());
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    for idx in 0..node.child_count() {
-        if let Some(child) = node.child(idx) {
-            collect_created_labels_proto(child, out);
-        }
-    }
-}
-
-fn apply_narrow_binary_selectors(mut node: Box<dyn Node>) -> Box<dyn Node> {
-    use mimir_proto::streamingpromqlpb::core::{BinaryExpressionHints, BinaryOperation as B};
-    let children: Vec<Box<dyn Node>> = (0..node.child_count())
-        .filter_map(|idx| {
-            node.child(idx)
-                .map(|c| apply_narrow_binary_selectors(c.clone_box()))
-        })
-        .collect();
-    let _ = node.set_children(children);
-
-    if node.node_type() == NodeType::BinaryExpression {
-        if let Some(bin) = node.as_any().downcast_ref::<BinaryExpression>() {
-            let lhs_vec = bin.lhs.as_deref().and_then(|n| n.result_type().ok())
-                == Some(mimir_promql::ValueType::Vector);
-            let rhs_vec = bin.rhs.as_deref().and_then(|n| n.result_type().ok())
-                == Some(mimir_promql::ValueType::Vector);
-            if lhs_vec
-                && rhs_vec
-                && bin.details.op != B::BINARY_LOR as i32
-                && bin.details.hints.is_none()
-            {
-                if let Some(matching) = bin.details.vector_matching.as_ref() {
-                    let has_fill = matching.fill_values.lhs_set || matching.fill_values.rhs_set;
-                    if !has_fill {
-                        let mut created = std::collections::BTreeSet::new();
-                        if let Some(rhs) = bin.rhs.as_deref() {
-                            collect_created_labels_proto(rhs, &mut created);
-                        }
-                        if matching.on && !matching.matching_labels.is_empty() {
-                            let include: Vec<String> = matching
-                                .matching_labels
-                                .iter()
-                                .filter(|l| {
-                                    l.as_str() != mimir_tsdb::labels::METRIC_NAME
-                                        && !created.contains(l.as_str())
-                                })
-                                .cloned()
-                                .collect();
-                            if !include.is_empty() {
-                                let mut updated = bin.clone();
-                                updated.details.hints = Some(BinaryExpressionHints {
-                                    include,
-                                    exclude: Vec::new(),
-                                });
-                                return Box::new(updated);
-                            }
-                        } else if !matching.on {
-                            let mut exclude = matching.matching_labels.clone();
-                            for label in created {
-                                if !exclude.contains(&label) {
-                                    exclude.push(label);
-                                }
-                            }
-                            exclude.sort();
-                            let mut updated = bin.clone();
-                            updated.details.hints = Some(BinaryExpressionHints {
-                                include: Vec::new(),
-                                exclude,
-                            });
-                            return Box::new(updated);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    node
-}
-
 pub fn build_plan(
     expression: &str,
     time_range: QueryTimeRange,
@@ -2106,7 +1657,7 @@ pub fn build_plan_with_extensions(
     if options.enable_eliminate_deduplicate_and_merge {
         let t0 = std::time::Instant::now();
         let mut eliminated = 0usize;
-        root = apply_eliminate_deduplicate_and_merge(
+        root = core_passes::eliminate_deduplicate_and_merge(
             root,
             enable_delayed_name_removal,
             &mut eliminated,
@@ -2124,7 +1675,7 @@ pub fn build_plan_with_extensions(
     {
         let t0 = std::time::Instant::now();
         let mut modified = false;
-        root = apply_remove_statically_empty_expressions(root, &mut modified);
+        root = core_passes::remove_statically_empty_expressions(root, &parameters, &mut modified)?;
         crate::planning::metrics::with_optimization_pass_metrics(|m| {
             if let Some(counters) = &m.remove_statically_empty_expressions {
                 counters.record(modified);
@@ -2132,7 +1683,7 @@ pub fn build_plan_with_extensions(
         });
         on_stage(
             "planning",
-            "Remove Statically Empty Expressions",
+            "Remove statically empty expressions",
             t0.elapsed(),
         );
     }
@@ -2190,7 +1741,7 @@ pub fn build_plan_with_extensions(
 
     if options.enable_narrow_binary_selectors {
         let t0 = std::time::Instant::now();
-        root = apply_narrow_binary_selectors(root);
+        root = core_passes::narrow_selectors(root);
         on_stage("planning", "Narrow selectors", t0.elapsed());
     }
 

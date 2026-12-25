@@ -395,7 +395,7 @@ fn write_json_string(out: &mut String, s: &str) {
 
 /// Shortest round-trip decimal digits and base-10 exponent of the first digit (`f` finite, > 0).
 fn shortest_digits(f: f64) -> (String, i32) {
-    let s = format!("{f:e}");
+    let s = crate::go_float::shortest_exp(f);
     let (mant, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
     let digits: String = mant.chars().filter(|c| *c != '.').collect();
     (digits, exp.parse().unwrap_or(0))

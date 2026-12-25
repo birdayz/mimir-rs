@@ -13,8 +13,8 @@ use super::binary_operation::{
     build_matchers, fill_group_labels_func, format_conflict_error, group_labels_func,
     vector_matching_group_key_func, FillLeftOptions, Hints, MissingLeftMode, VectorVectorEvaluator,
 };
-use super::merge_series::MergeConflict;
 use super::operator_buffer::{put_instant_vector_series_data, InstantVectorOperatorBuffer};
+use crate::operators::series_merging::{merge_series, MergeConflict};
 use crate::types::annotations::{Annotations, Error};
 use crate::types::data::{InstantVectorSeriesData, QueryTimeRange, SeriesMetadata};
 use crate::types::operator::{InstantVectorOperator, Operator, PrepareParams, SeriesOperator};
@@ -834,7 +834,9 @@ impl OneToOneVectorVectorBinaryOperation {
     fn merge_conflict_to_error(&self, conflict: MergeConflict, left: bool) -> Error {
         format_conflict_error(
             conflict.first_conflicting_series_index,
-            conflict.second_conflicting_series_index,
+            conflict
+                .second_conflicting_series_index
+                .map_or(-1, |idx| idx as isize),
             &conflict.description,
             conflict.timestamp,
             if left {
@@ -855,7 +857,7 @@ impl OneToOneVectorVectorBinaryOperation {
         indices: Vec<usize>,
         left: bool,
     ) -> Result<InstantVectorSeriesData, Error> {
-        let (merged, conflict) = merge_one_to_one_series(data, indices, &self.tracker)?;
+        let (merged, conflict) = merge_series(data, indices, &self.tracker)?;
         if let Some(conflict) = conflict {
             return Err(self.merge_conflict_to_error(conflict, left));
         }
@@ -960,8 +962,7 @@ impl OneToOneVectorVectorBinaryOperation {
             put_instant_vector_series_data(fill_left, &self.tracker);
             return Ok(result);
         }
-        let (merged, conflict) =
-            merge_one_to_one_series(vec![result, fill_left], vec![0, 1], &self.tracker)?;
+        let (merged, conflict) = merge_series(vec![result, fill_left], vec![0, 1], &self.tracker)?;
         if let Some(conflict) = conflict {
             return Err(format!(
                 "found {} at timestamp {} while merging the fill-left points of a match group for operator {}; this indicates a bug in the query engine",
@@ -1004,8 +1005,25 @@ impl OneToOneVectorVectorBinaryOperation {
 
     fn validate_right_groups(&mut self) -> Result<(), Error> {
         for side_idx in std::mem::take(&mut self.right_validation_groups) {
-            self.populate_right_side(side_idx)?;
-            let data = std::mem::take(&mut self.right_sides[side_idx].merged_data);
+            let indices = self.right_sides[side_idx]
+                .right_series_indices
+                .take()
+                .unwrap_or_default();
+            let data = self
+                .right_buffer
+                .as_mut()
+                .ok_or_else(|| Error::from("right buffer missing"))?
+                .get_series(&indices)
+                .map_err(|err| Error::Wrapped {
+                    prefix: "read unmatched right-side group for fill validation".into(),
+                    source: Box::new(err),
+                })?;
+            let data = self
+                .merge_single_side(data, indices, false)
+                .map_err(|err| Error::Wrapped {
+                    prefix: "validate unmatched right-side group for fill".into(),
+                    source: Box::new(err),
+                })?;
             put_instant_vector_series_data(data, &self.tracker);
         }
         Ok(())
@@ -1226,146 +1244,6 @@ impl OneToOneVectorVectorBinaryOperation {
     }
 }
 
-fn merge_one_to_one_series(
-    mut data: Vec<InstantVectorSeriesData>,
-    mut source_series_indices: Vec<usize>,
-    tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
-) -> Result<(InstantVectorSeriesData, Option<MergeConflict>), Error> {
-    if data.is_empty() {
-        return Ok((InstantVectorSeriesData::default(), None));
-    }
-    if data.len() == 1 {
-        return Ok((data.pop().unwrap_or_default(), None));
-    }
-
-    for start in 0..data.len() {
-        let mut best = start;
-        for candidate in start + 1..data.len() {
-            let key = |idx: usize| {
-                let first_float = data[idx].floats.first().map(|point| point.t);
-                let first_histogram = data[idx].histograms.first().map(|point| point.t);
-                match (first_float, first_histogram) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                }
-            };
-            if key(candidate) < key(best) {
-                best = candidate;
-            }
-        }
-        data.swap(start, best);
-        source_series_indices.swap(start, best);
-    }
-
-    let mut float_count = 0usize;
-    let mut histogram_count = 0usize;
-    for series in &data {
-        float_count += series.floats.len();
-        histogram_count += series.histograms.len();
-    }
-    let mut floats = crate::types::pool::get_fpoint_slice(float_count, tracker)?;
-    let mut histograms = match crate::types::pool::get_hpoint_slice(histogram_count, tracker) {
-        Ok(histograms) => histograms,
-        Err(error) => {
-            crate::types::pool::put_fpoint_slice(&mut floats, tracker);
-            return Err(error.into());
-        }
-    };
-
-    let mut conflict = None;
-    let mut last_float: Option<(i64, usize)> = None;
-    let mut last_histogram: Option<(i64, usize)> = None;
-
-    loop {
-        let mut next_float: Option<(i64, usize)> = None;
-        for (idx, series) in data.iter().enumerate() {
-            let Some(point) = series.floats.first() else {
-                continue;
-            };
-            match next_float {
-                Some((t, _)) if t <= point.t => {}
-                _ => next_float = Some((point.t, idx)),
-            }
-        }
-        let mut next_histogram: Option<(i64, usize)> = None;
-        for (idx, series) in data.iter().enumerate() {
-            let Some(point) = series.histograms.first() else {
-                continue;
-            };
-            match next_histogram {
-                Some((t, _)) if t <= point.t => {}
-                _ => next_histogram = Some((point.t, idx)),
-            }
-        }
-        let next_t = match (next_float, next_histogram) {
-            (Some((a, _)), Some((b, _))) => a.min(b),
-            (Some((a, _)), None) => a,
-            (None, Some((b, _))) => b,
-            (None, None) => break,
-        };
-
-        let float_at_step = next_float.is_some_and(|(t, _)| t == next_t);
-        let histogram_at_step = next_histogram.is_some_and(|(t, _)| t == next_t);
-        if float_at_step && histogram_at_step {
-            conflict = Some(MergeConflict {
-                first_conflicting_series_index: source_series_indices.first().copied().unwrap_or(0),
-                second_conflicting_series_index: -1,
-                description: "both float and histogram samples".to_string(),
-                timestamp: next_t,
-            });
-            break;
-        }
-        if float_at_step {
-            let idx = next_float.map(|(_, idx)| idx).unwrap_or(0);
-            if let Some((previous_t, previous_source)) = last_float {
-                if previous_t == next_t {
-                    conflict = Some(MergeConflict {
-                        first_conflicting_series_index: previous_source,
-                        second_conflicting_series_index: source_series_indices[idx] as isize,
-                        description: "duplicate series".to_string(),
-                        timestamp: next_t,
-                    });
-                    break;
-                }
-            }
-            let point = data[idx].floats.remove(0);
-            floats.push(point);
-            last_float = Some((next_t, source_series_indices[idx]));
-        } else {
-            let idx = next_histogram.map(|(_, idx)| idx).unwrap_or(0);
-            if let Some((previous_t, previous_source)) = last_histogram {
-                if previous_t == next_t {
-                    conflict = Some(MergeConflict {
-                        first_conflicting_series_index: previous_source,
-                        second_conflicting_series_index: source_series_indices[idx] as isize,
-                        description: "duplicate series".to_string(),
-                        timestamp: next_t,
-                    });
-                    break;
-                }
-            }
-            let point = data[idx].histograms.remove(0);
-            histograms.push(point);
-            last_histogram = Some((next_t, source_series_indices[idx]));
-        }
-    }
-
-    for series in &mut data {
-        crate::types::pool::put_fpoint_slice(&mut series.floats, tracker);
-        crate::types::pool::put_hpoint_slice(&mut series.histograms, tracker);
-    }
-
-    if conflict.is_some() {
-        crate::types::pool::put_fpoint_slice(&mut floats, tracker);
-        crate::types::pool::put_hpoint_slice(&mut histograms, tracker);
-        return Ok((InstantVectorSeriesData::default(), conflict));
-    }
-
-    Ok((InstantVectorSeriesData { floats, histograms }, None))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn merge_single_side_for_test(
     data: Vec<InstantVectorSeriesData>,
@@ -1377,11 +1255,13 @@ pub fn merge_single_side_for_test(
     return_bool: bool,
     tracker: &mimir_proto::client::streaming::MemoryConsumptionTracker,
 ) -> Result<InstantVectorSeriesData, Error> {
-    let (merged, conflict) = merge_one_to_one_series(data, indices, tracker)?;
+    let (merged, conflict) = merge_series(data, indices, tracker)?;
     if let Some(conflict) = conflict {
         return Err(format_conflict_error(
             conflict.first_conflicting_series_index,
-            conflict.second_conflicting_series_index,
+            conflict
+                .second_conflicting_series_index
+                .map_or(-1, |idx| idx as isize),
             &conflict.description,
             conflict.timestamp,
             metadata,

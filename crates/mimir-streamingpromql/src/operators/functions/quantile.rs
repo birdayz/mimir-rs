@@ -4,6 +4,7 @@
 
 use mimir_common::math_util;
 use mimir_promql::posrange::PositionRange;
+use mimir_tsdb::chunkenc::histogram_model::Bucket as HistogramBucket;
 use mimir_tsdb::chunkenc::FloatHistogram;
 
 use crate::types::annotations::{
@@ -225,17 +226,6 @@ pub fn bucket_fraction(lower: f64, upper: f64, buckets: &mut Buckets) -> f64 {
     (upper_rank - lower_rank) / count
 }
 
-fn iter_buckets(
-    h: &FloatHistogram,
-    reverse: bool,
-) -> Vec<mimir_tsdb::chunkenc::histogram_model::Bucket<f64>> {
-    if reverse {
-        h.all_reverse_bucket_iter().collect()
-    } else {
-        h.all_bucket_iter().collect()
-    }
-}
-
 pub fn histogram_quantile(
     q: f64,
     h: &FloatHistogram,
@@ -252,37 +242,32 @@ pub fn histogram_quantile(
     if h.count == 0.0 || q.is_nan() {
         return (f64::NAN, annos);
     }
-    let reverse = !h.sum.is_nan() && q >= 0.5;
-    let mut rank = if reverse {
-        (1.0 - q) * h.count
+    let forward = h.sum.is_nan() || q < 0.5;
+    let mut buckets: Box<dyn Iterator<Item = HistogramBucket<f64>> + '_> = if forward {
+        Box::new(h.all_bucket_iter())
     } else {
-        q * h.count
+        Box::new(h.all_reverse_bucket_iter())
     };
-    let buckets = iter_buckets(h, reverse);
+    let mut rank = if forward { q } else { 1.0 - q } * h.count;
+    let mut bucket = HistogramBucket {
+        lower: 0.0,
+        upper: 0.0,
+        lower_inclusive: false,
+        upper_inclusive: false,
+        count: 0.0,
+        index: 0,
+    };
     let mut count = 0.0;
-    let mut selected = None;
-    for bucket in &buckets {
+    for next in buckets.by_ref() {
+        bucket = next;
         if bucket.count == 0.0 {
             continue;
         }
         count += bucket.count;
         if count >= rank {
-            selected = Some(*bucket);
             break;
         }
     }
-    let Some(mut bucket) = selected else {
-        let mut value = f64::NAN;
-        if h.sum.is_nan() {
-            annos.add(new_native_histogram_quantile_nan_result_info(
-                metric_name,
-                pos,
-            ));
-        } else if let Some(last) = buckets.last() {
-            value = last.upper;
-        }
-        return (value, annos);
-    };
     if !h.uses_custom_buckets() && bucket.lower < 0.0 && bucket.upper > 0.0 {
         if h.negative_buckets.is_empty() && !h.positive_buckets.is_empty() {
             bucket.lower = 0.0;
@@ -312,22 +297,16 @@ pub fn histogram_quantile(
         }
         return (bucket.upper, annos);
     }
-    if h.sum.is_nan() || q < 0.5 {
+    if forward {
         rank -= count - bucket.count;
     } else {
         rank = count - rank;
     }
     if h.sum.is_nan() {
-        let mut total = count;
-        for b in buckets.iter().skip_while(|b| b.index != bucket.index) {
-            let _ = b;
+        for next in buckets {
+            count += next.count;
         }
-        for b in &buckets {
-            if b.index > bucket.index {
-                total += b.count;
-            }
-        }
-        if total < h.count {
+        if count < h.count {
             annos.add(new_native_histogram_quantile_nan_skew_info(
                 metric_name,
                 pos,
@@ -370,7 +349,6 @@ pub fn histogram_fraction(
     if lower >= upper {
         return (0.0, annos);
     }
-    let mut count = 0.0;
     let mut rank = 0.0;
     let mut lower_rank = 0.0;
     let mut upper_rank = 0.0;
@@ -379,7 +357,6 @@ pub fn histogram_fraction(
     let buckets: Vec<_> = h.all_bucket_iter().collect();
     for b in &buckets {
         let mut b = *b;
-        count += b.count;
         let mut zero_bucket = false;
         if h.uses_custom_buckets() {
             if b.lower == f64::NEG_INFINITY && b.upper > 0.0 {
@@ -432,17 +409,15 @@ pub fn histogram_fraction(
         }
         rank += b.count;
     }
-    if h.sum.is_nan() {
-        let mut bucket_count = 0.0;
-        for b in &buckets {
-            bucket_count += b.count;
-        }
-        if bucket_count < h.count {
+    let count = if h.sum.is_nan() {
+        let count = buckets.iter().fold(0.0, |count, b| count + b.count);
+        if count < h.count {
             annos.add(new_native_histogram_fraction_nans_info(metric_name, pos));
         }
+        count
     } else {
-        count = h.count;
-    }
+        h.count
+    };
     if !lower_set || lower_rank > count {
         lower_rank = count;
     }
