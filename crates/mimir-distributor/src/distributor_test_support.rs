@@ -383,6 +383,8 @@ pub struct MockIngester {
     pub push_indexes: Mutex<Vec<Arc<[usize]>>>,
     pub push_metadata: Mutex<Vec<tonic::metadata::MetadataMap>>,
     pub push_sizes: Mutex<Vec<(usize, usize)>>,
+    /// Exact `cortexpb.WriteRequest` bytes each push would put on the wire.
+    pub wire_bodies: Mutex<Vec<Vec<u8>>>,
     pub soft_push_error: AtomicBool,
     pub user_ids: Mutex<Vec<String>>,
     pub tokens: Mutex<Vec<u32>>,
@@ -560,9 +562,39 @@ impl IngesterPushClient for MockIngester {
         if let Ok(mut indexes) = self.push_indexes.lock() {
             indexes.push(Arc::clone(&req.indexes));
         }
+        if let Ok(mut bodies) = self.wire_bodies.lock() {
+            bodies.push(prost::Message::encode_to_vec(&req.wire_slice()));
+        }
         let request = req.materialize();
         if let Ok(mut sizes) = self.push_sizes.lock() {
             sizes.push((req.serialized_size, request.encoded_len()));
+        }
+        let result = self.push_impl(&request, user_id);
+        Box::pin(async move { result })
+    }
+
+    fn push_encoded<'a>(
+        &'a self,
+        _ctx: &'a RingContext,
+        user_id: &'a str,
+        body: bytes::Bytes,
+        metadata: &'a tonic::metadata::MetadataMap,
+    ) -> BoxFuture<'a, Result<WriteResponse, BoxDynError>> {
+        if let Ok(mut recorded) = self.push_metadata.lock() {
+            recorded.push(metadata.clone());
+        }
+        if let Ok(mut bodies) = self.wire_bodies.lock() {
+            bodies.push(body.to_vec());
+        }
+        let request = match <WriteRequest as prost::Message>::decode(body.as_ref()) {
+            Ok(request) => request,
+            Err(err) => {
+                let err: BoxDynError = Arc::new(MockIngesterError(err.to_string()));
+                return Box::pin(async move { Err(err) });
+            }
+        };
+        if let Ok(mut sizes) = self.push_sizes.lock() {
+            sizes.push((body.len(), request.encoded_len()));
         }
         let result = self.push_impl(&request, user_id);
         Box::pin(async move { result })

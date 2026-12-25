@@ -952,6 +952,44 @@ impl prost::Message for SharedWriteRequestSlice {
     }
 }
 
+/// Encode-only outbound `WriteRequest` whose wire bytes were serialized ahead of time (the
+/// distributor's borrowed classic push builds each ingester's request straight from the decoded
+/// request body). The bytes are emitted verbatim.
+#[derive(Clone, Debug, Default)]
+pub struct PreEncodedWriteRequest(pub Bytes);
+
+impl prost::Message for PreEncodedWriteRequest {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut)
+    where
+        Self: Sized,
+    {
+        buf.put_slice(&self.0);
+    }
+
+    fn merge_field(
+        &mut self,
+        _tag: u32,
+        _wire_type: prost::encoding::WireType,
+        _buf: &mut impl prost::bytes::Buf,
+        _ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError>
+    where
+        Self: Sized,
+    {
+        Err(prost::DecodeError::new(
+            "PreEncodedWriteRequest is encode-only; decode into WriteRequest",
+        ))
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn clear(&mut self) {
+        self.0 = Bytes::new();
+    }
+}
+
 impl WriteRequest {
     /// Returns the minimum timestamp (milliseconds) among all series in the WriteRequest,
     /// or `i64::MAX` if empty. Ported from `WriteRequest.MinTimestamp` in `pkg/mimirpb/custom.go`.

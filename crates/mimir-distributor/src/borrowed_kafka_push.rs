@@ -41,8 +41,19 @@ const MAX_RETAINED_KEYS: usize = 1 << 20;
 
 pub enum BorrowedFastPath {
     Prepared(PreparedPush),
+    /// Classic (gRPC ingester) push, serialized per replica: see `borrowed_classic_push`.
+    PreparedClassic(crate::borrowed_classic_push::PreparedClassicPush),
     EarlyReturn(Result<WriteResponse, ErrorWithStatus>),
     Fallback,
+}
+
+/// Where a borrowed fast-path push is written once validated and admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastTarget {
+    /// Ingest storage: Kafka records.
+    Kafka,
+    /// Classic push: one gRPC `Push` per ingester replica.
+    Classic,
 }
 
 /// Serialized records plus the inflight accounting of the request; dropping it (e.g. when the
@@ -206,10 +217,24 @@ impl Distributor {
         is_rw2: bool,
         state: &mut RequestState,
     ) -> BorrowedFastPath {
+        self.prepare_borrowed(user_id, borrowed, is_rw2, state, FastTarget::Kafka)
+    }
+
+    /// Shared synchronous half of the borrowed fast paths: fused validation, admission, metrics,
+    /// then serialization for `target`.
+    pub(crate) fn prepare_borrowed(
+        self: &Arc<Self>,
+        user_id: &str,
+        borrowed: &BorrowedWriteRequest<'_, '_>,
+        is_rw2: bool,
+        state: &mut RequestState,
+        target: FastTarget,
+    ) -> BorrowedFastPath {
         FAST_KEYS.with(|cell| {
             let mut keys = cell.borrow_mut();
             keys.clear();
-            let out = self.prepare_borrowed_inner(user_id, borrowed, is_rw2, state, &mut keys);
+            let out =
+                self.prepare_borrowed_inner(user_id, borrowed, is_rw2, state, &mut keys, target);
             if keys.capacity() > MAX_RETAINED_KEYS {
                 *keys = Vec::new();
             }
@@ -224,6 +249,7 @@ impl Distributor {
         is_rw2: bool,
         state: &mut RequestState,
         keys: &mut Vec<u32>,
+        target: FastTarget,
     ) -> BorrowedFastPath {
         use BorrowedFastPath::Fallback;
 
@@ -256,15 +282,22 @@ impl Distributor {
         {
             return Fallback;
         }
-        let rings: Vec<Arc<dyn PartitionRing>> = match &self.ingest_partition_rings {
-            Some(rings) => rings(),
-            None => self.partition_ring.iter().cloned().collect(),
-        };
-        let Some(ring) = rings.first() else {
-            return Fallback;
-        };
-        let Some(writer) = &self.partition_writer else {
-            return Fallback;
+        // Kafka needs a partition ring and writer; checked before any side effect.
+        let kafka: Option<(Arc<dyn PartitionRing>, Arc<dyn PartitionWriter>)> = match target {
+            FastTarget::Kafka => {
+                let rings: Vec<Arc<dyn PartitionRing>> = match &self.ingest_partition_rings {
+                    Some(rings) => rings(),
+                    None => self.partition_ring.iter().cloned().collect(),
+                };
+                let Some(ring) = rings.first().cloned() else {
+                    return Fallback;
+                };
+                let Some(writer) = self.partition_writer.clone() else {
+                    return Fallback;
+                };
+                Some((ring, writer))
+            }
+            FastTarget::Classic => None,
         };
 
         let scheme = self.limits.name_validation_scheme(user_id);
@@ -599,6 +632,18 @@ impl Distributor {
             c.inc_by(req_size as f64);
         }
 
+        let Some((ring, writer)) = kafka else {
+            return self.prepare_classic_tail(
+                user_id,
+                borrowed,
+                is_rw2,
+                &tl,
+                keys,
+                initial_metadata_index,
+                guard,
+                state,
+            );
+        };
         let shard_size = tl
             .effective_ingestion_partitions_tenant_write_shard_size()
             .max(0) as usize;
@@ -646,7 +691,7 @@ impl Distributor {
         ) {
             Ok(batch) => BorrowedFastPath::Prepared(PreparedPush {
                 batch,
-                writer: Arc::clone(writer),
+                writer: Arc::clone(&writer),
                 guard,
             }),
             Err(err) => {
@@ -948,7 +993,7 @@ mod tests {
             .distributor
             .prepare_borrowed_kafka_push("tenant-a", &borrowed, rw2, &mut state)
         {
-            BorrowedFastPath::Prepared(_) => Kind::Prepared,
+            BorrowedFastPath::Prepared(_) | BorrowedFastPath::PreparedClassic(_) => Kind::Prepared,
             BorrowedFastPath::EarlyReturn(Ok(_)) => Kind::EarlyOk,
             BorrowedFastPath::EarlyReturn(Err(_)) => Kind::EarlyErr,
             BorrowedFastPath::Fallback => Kind::Fallback,
@@ -1456,7 +1501,9 @@ mod tests {
             .prepare_borrowed_kafka_push("tenant-a", &borrowed, false, &mut state);
         match step {
             BorrowedFastPath::EarlyReturn(_) => {}
-            BorrowedFastPath::Prepared(_) => panic!("writer must reject preparation"),
+            BorrowedFastPath::Prepared(_) | BorrowedFastPath::PreparedClassic(_) => {
+                panic!("writer must reject preparation")
+            }
             BorrowedFastPath::Fallback => panic!("fast path fell back"),
         }
         for _ in 0..2 {

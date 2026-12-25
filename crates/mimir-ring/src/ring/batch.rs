@@ -320,13 +320,68 @@ where
     Fut: Future<Output = Result<(), BoxDynError>> + Send + 'static,
 {
     let cleanup: CleanupFn = opts.cleanup.unwrap_or_else(|| Arc::new(|| {}));
-    let is_client_error: IsClientErrorFn = opts
-        .is_client_error
-        .unwrap_or_else(|| Arc::new(is_http_status_4xx));
+    let prepared = match prepare_batch(ctx, op, r, keys) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            cleanup();
+            return Err(err);
+        }
+    };
+    run_prepared_batch(
+        ctx,
+        prepared,
+        callback,
+        DoBatchOptions {
+            cleanup: Some(cleanup),
+            is_client_error: opts.is_client_error,
+        },
+    )
+    .await
+}
 
+/// One instance of a [`PreparedBatch`] and the indexes (into the batch keys) it receives.
+#[derive(Debug)]
+pub struct PreparedInstance {
+    pub desc: InstanceDesc,
+    pub indexes: Vec<usize>,
+}
+
+/// The synchronous half of DoBatch: every key's replication set resolved and the keys grouped by
+/// instance, with one quorum tracker per key. Run it with [`run_prepared_batch`].
+#[derive(Debug)]
+pub struct PreparedBatch {
+    instances: Vec<PreparedInstance>,
+    item_trackers: Vec<ItemTracker>,
+}
+
+impl PreparedBatch {
+    pub fn instances(&self) -> &[PreparedInstance] {
+        &self.instances
+    }
+}
+
+impl std::fmt::Debug for ItemTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemTracker")
+            .field("min_success", &self.min_success)
+            .field("max_failures", &self.max_failures)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolves the replication set of every key and groups the keys by instance, without running
+/// anything: the synchronous half of [`do_batch_with_options`] (dskit `DoBatchWithOptions` up to
+/// the per-instance goroutines). Callers that need the per-instance key sets before sending (for
+/// example to serialize each instance's request while borrowed data is alive) prepare first and
+/// then call [`run_prepared_batch`].
+pub fn prepare_batch(
+    ctx: &RingContext,
+    op: Operation,
+    r: &dyn DoBatchRing,
+    keys: &[u32],
+) -> Result<PreparedBatch, BoxDynError> {
     let instances_count = r.instances_count();
     if instances_count == 0 {
-        cleanup();
         return Err(Arc::new(SimpleError(
             "DoBatch: InstancesCount <= 0".to_string(),
         )));
@@ -342,22 +397,14 @@ where
     let mut sets = BatchReplicationSets::with_capacity(keys.len(), r.replication_factor());
     for chunk in keys.chunks(10_000) {
         if let Some(cause) = ctx.cause() {
-            cleanup();
             return Err(cause);
         }
-        if let Err(e) = r.get_replication_sets(chunk, op, &mut sets) {
-            cleanup();
-            return Err(Arc::new(e));
-        }
+        r.get_replication_sets(chunk, op, &mut sets)
+            .map_err(|e| Arc::new(e) as BoxDynError)?;
     }
 
-    struct BatchInstance {
-        desc: InstanceDesc,
-        tracker_indexes: Vec<usize>,
-        indexes: Vec<usize>,
-    }
-    let mut instances: Vec<Option<BatchInstance>> = Vec::new();
-    instances.resize_with(sets.instances.len(), || None);
+    let mut by_slot: Vec<Option<PreparedInstance>> = Vec::new();
+    by_slot.resize_with(sets.instances.len(), || None);
     let mut item_trackers: Vec<ItemTracker> = Vec::with_capacity(keys.len());
     for i in 0..sets.len() {
         let replicas = sets.key_replicas(i);
@@ -369,20 +416,46 @@ where
             replicas.len() as i32,
         ));
         for &slot in replicas {
-            let entry = instances[slot as usize].get_or_insert_with(|| BatchInstance {
-                desc: sets.instances[slot as usize].clone(),
-                tracker_indexes: Vec::with_capacity(expected_per_inst),
-                indexes: Vec::with_capacity(expected_per_inst),
-            });
-            entry.tracker_indexes.push(i);
-            entry.indexes.push(i);
+            by_slot[slot as usize]
+                .get_or_insert_with(|| PreparedInstance {
+                    desc: sets.instances[slot as usize].clone(),
+                    indexes: Vec::with_capacity(expected_per_inst),
+                })
+                .indexes
+                .push(i);
         }
     }
 
     if let Some(cause) = ctx.cause() {
-        cleanup();
         return Err(cause);
     }
+    Ok(PreparedBatch {
+        instances: by_slot.into_iter().flatten().collect(),
+        item_trackers,
+    })
+}
+
+/// The asynchronous half of DoBatch: runs `callback` once per instance of `prepared` and resolves
+/// when every key reached quorum, the first key failed, or `ctx` is done. `opts.cleanup` runs once
+/// all callbacks finished.
+pub async fn run_prepared_batch<F, Fut>(
+    ctx: &RingContext,
+    prepared: PreparedBatch,
+    callback: F,
+    opts: DoBatchOptions,
+) -> Result<(), BoxDynError>
+where
+    F: Fn(InstanceDesc, Vec<usize>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), BoxDynError>> + Send + 'static,
+{
+    let cleanup: CleanupFn = opts.cleanup.unwrap_or_else(|| Arc::new(|| {}));
+    let is_client_error: IsClientErrorFn = opts
+        .is_client_error
+        .unwrap_or_else(|| Arc::new(is_http_status_4xx));
+    let PreparedBatch {
+        instances,
+        item_trackers,
+    } = prepared;
 
     let (tracker, done_rx, err_rx) = BatchTracker::new(item_trackers.len() as i32);
     let item_trackers: Arc<[ItemTracker]> = item_trackers.into();
@@ -390,12 +463,13 @@ where
     let mut handles = Vec::with_capacity(instances.len());
 
     let parent_trace = mimir_common::tracing::current_propagation_context();
-    for inst in instances.into_iter().flatten() {
+    for inst in instances {
         let cb = Arc::clone(&callback);
         let trackers = Arc::clone(&item_trackers);
         let tr = Arc::clone(&tracker);
         let ice = Arc::clone(&is_client_error);
         let trace_ctx = parent_trace.clone();
+        let tracker_indexes = inst.indexes.clone();
         handles.push(tokio::spawn(async move {
             let res = match trace_ctx {
                 Some(tc) => {
@@ -406,7 +480,7 @@ where
                 }
                 None => cb(inst.desc, inst.indexes).await,
             };
-            tr.record_indexed(&trackers, &inst.tracker_indexes, res.err(), ice.as_ref());
+            tr.record_indexed(&trackers, &tracker_indexes, res.err(), ice.as_ref());
         }));
     }
 

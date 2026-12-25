@@ -138,7 +138,9 @@ impl HttpPushHandler {
         let shared_state = shared.unwrap_or_else(|| {
             crate::distributor::SharedRequestState::new(RequestState::default())
         });
-        let (result, state) = if self.distributor.can_use_borrowed_kafka_fast_path() {
+        let (result, state) = if self.distributor.can_use_borrowed_kafka_fast_path()
+            || self.distributor.can_use_borrowed_classic_fast_path()
+        {
             match self.borrowed_fast_step(
                 headers,
                 &body,
@@ -153,6 +155,13 @@ impl HttpPushHandler {
                     let result = self
                         .distributor
                         .finish_borrowed_kafka_push(prepared, &mut state)
+                        .await;
+                    (result, state)
+                }
+                FastStep::PreparedClassic(prepared, mut state) => {
+                    let result = self
+                        .distributor
+                        .finish_borrowed_classic_push(prepared, &mut state)
                         .await;
                     (result, state)
                 }
@@ -265,11 +274,21 @@ impl HttpPushHandler {
                                 let mut state = shared.lock().clone();
                                 state.unmarshal_from_rw2 = is_rw2;
                                 state.uncompressed_body_size = uncompressed_size;
-                                match self.distributor.prepare_borrowed_kafka_push(
-                                    user_id, &borrowed, is_rw2, &mut state,
-                                ) {
+                                let fast = if self.distributor.can_use_borrowed_kafka_fast_path() {
+                                    self.distributor.prepare_borrowed_kafka_push(
+                                        user_id, &borrowed, is_rw2, &mut state,
+                                    )
+                                } else {
+                                    self.distributor.prepare_borrowed_classic_push(
+                                        user_id, &borrowed, is_rw2, &mut state,
+                                    )
+                                };
+                                match fast {
                                     BorrowedFastPath::Prepared(prepared) => {
                                         FastStep::Prepared(prepared, state)
+                                    }
+                                    BorrowedFastPath::PreparedClassic(prepared) => {
+                                        FastStep::PreparedClassic(prepared, state)
                                     }
                                     BorrowedFastPath::EarlyReturn(result) => {
                                         FastStep::Early(result, state)
@@ -301,6 +320,7 @@ impl HttpPushHandler {
                 match &step {
                     FastStep::Early(_, state)
                     | FastStep::Prepared(_, state)
+                    | FastStep::PreparedClassic(_, state)
                     | FastStep::Fallback(_, state) => {
                         *shared.lock() = state.clone();
                     }
@@ -367,6 +387,10 @@ enum FastStep {
     Rejected(Box<Response>),
     Early(Result<WriteResponse, ErrorWithStatus>, RequestState),
     Prepared(PreparedPush, RequestState),
+    PreparedClassic(
+        crate::borrowed_classic_push::PreparedClassicPush,
+        RequestState,
+    ),
     Fallback(WriteRequest, RequestState),
 }
 
