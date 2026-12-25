@@ -65,7 +65,7 @@ impl Rng {
 // Dataset
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct GenHist {
     t: i64,
     schema: i32,
@@ -79,14 +79,28 @@ struct GenHist {
     hint: u32,
     float: bool,
     custom: Vec<f64>,
+    /// Stored as it is, instead of what the fields above describe.
+    exact: Option<FloatHistogram>,
 }
 
 impl GenHist {
+    fn exact(t: i64, h: FloatHistogram) -> Self {
+        Self {
+            t,
+            float: true,
+            exact: Some(h),
+            ..Default::default()
+        }
+    }
+
     fn count(&self) -> u64 {
         self.zero_count + self.pos.iter().sum::<u64>() + self.neg.iter().sum::<u64>()
     }
 
     fn to_float_histogram(&self) -> FloatHistogram {
+        if let Some(h) = &self.exact {
+            return h.clone();
+        }
         let spans = |s: &[(i32, u32)]| {
             s.iter()
                 .map(|&(offset, length)| HistogramSpan { offset, length })
@@ -108,6 +122,26 @@ impl GenHist {
     }
 
     fn to_oracle_json(&self) -> Json {
+        if self.float {
+            let h = self.to_float_histogram();
+            let spans = |s: &[HistogramSpan]| {
+                s.iter()
+                    .map(|s| json!({"offset": s.offset, "length": s.length}))
+                    .collect::<Vec<_>>()
+            };
+            return json!({
+                "timestamp_ms": self.t, "schema": h.schema,
+                "zero_threshold": h.zero_threshold,
+                "zero_count_float": h.zero_count,
+                "count_float": h.count,
+                "sum": h.sum, "reset_hint": h.counter_reset_hint as u32, "is_float": true,
+                "positive_spans": spans(&h.positive_spans),
+                "positive_counts": h.positive_buckets,
+                "negative_spans": spans(&h.negative_spans),
+                "negative_counts": h.negative_buckets,
+                "custom_values": h.custom_values,
+            });
+        }
         let spans = |s: &[(i32, u32)]| {
             s.iter()
                 .map(|&(offset, length)| json!({"offset": offset, "length": length}))
@@ -123,32 +157,17 @@ impl GenHist {
                 })
                 .collect::<Vec<_>>()
         };
-        if self.float {
-            json!({
-                "timestamp_ms": self.t, "schema": self.schema,
-                "zero_threshold": self.zero_threshold,
-                "zero_count_float": self.zero_count as f64,
-                "count_float": self.count() as f64,
-                "sum": self.sum, "reset_hint": self.hint, "is_float": true,
-                "positive_spans": spans(&self.pos_spans),
-                "positive_counts": self.pos.iter().map(|&c| c as f64).collect::<Vec<_>>(),
-                "negative_spans": spans(&self.neg_spans),
-                "negative_counts": self.neg.iter().map(|&c| c as f64).collect::<Vec<_>>(),
-                "custom_values": self.custom,
-            })
-        } else {
-            json!({
-                "timestamp_ms": self.t, "schema": self.schema,
-                "zero_threshold": self.zero_threshold,
-                "zero_count": self.zero_count, "count": self.count(),
-                "sum": self.sum, "reset_hint": self.hint, "is_float": false,
-                "positive_spans": spans(&self.pos_spans),
-                "positive_deltas": deltas(&self.pos),
-                "negative_spans": spans(&self.neg_spans),
-                "negative_deltas": deltas(&self.neg),
-                "custom_values": self.custom,
-            })
-        }
+        json!({
+            "timestamp_ms": self.t, "schema": self.schema,
+            "zero_threshold": self.zero_threshold,
+            "zero_count": self.zero_count, "count": self.count(),
+            "sum": self.sum, "reset_hint": self.hint, "is_float": false,
+            "positive_spans": spans(&self.pos_spans),
+            "positive_deltas": deltas(&self.pos),
+            "negative_spans": spans(&self.neg_spans),
+            "negative_deltas": deltas(&self.neg),
+            "custom_values": self.custom,
+        })
     }
 }
 
@@ -296,6 +315,7 @@ fn gen_hist_series(rng: &mut Rng, kind: u64, interval: i64, gap_pct: u64) -> Vec
             hint,
             float,
             custom: cv,
+            exact: None,
         });
     }
     out
@@ -525,6 +545,33 @@ struct XResponse {
 }
 
 impl XHist {
+    /// None if a value is not finite: JSON cannot carry it to Go.
+    fn to_finite_float_histogram(&self) -> Option<FloatHistogram> {
+        let value = |bits: u64| Some(f64::from_bits(bits)).filter(|v| v.is_finite());
+        let values = |bits: &[u64]| bits.iter().map(|&b| value(b)).collect::<Option<Vec<_>>>();
+        let spans = |s: &[XSpan]| {
+            s.iter()
+                .map(|s| HistogramSpan {
+                    offset: s.offset,
+                    length: s.length,
+                })
+                .collect::<Vec<_>>()
+        };
+        Some(FloatHistogram {
+            counter_reset_hint: CounterResetHint::from_u8(self.reset_hint as u8),
+            schema: self.schema,
+            zero_threshold: value(self.zero_threshold)?,
+            zero_count: value(self.zero_count)?,
+            count: value(self.count)?,
+            sum: value(self.sum)?,
+            positive_spans: spans(&self.pos_spans),
+            negative_spans: spans(&self.neg_spans),
+            positive_buckets: values(&self.pos_buckets)?,
+            negative_buckets: values(&self.neg_buckets)?,
+            custom_values: values(&self.custom)?,
+        })
+    }
+
     fn canonicalise(&mut self) {
         self.zero_threshold = canon(self.zero_threshold);
         self.zero_count = canon(self.zero_count);
@@ -1681,6 +1728,17 @@ fn innermost_map_ordered(
     Ok(Some((pos.start as usize..pos.end as usize, steps)))
 }
 
+/// `matrix` with the labels the series have once names are dropped, sorted by them.
+fn with_final_labels(mut matrix: Vec<XSeries>) -> Vec<XSeries> {
+    for s in &mut matrix {
+        if std::mem::take(&mut s.drop_name) {
+            s.metric.remove("__name__");
+        }
+    }
+    matrix.sort_by(|a, b| a.metric.cmp(&b.metric));
+    matrix
+}
+
 /// Proves that Go and Rust differ on `q` only because Go returns some series in map order.
 ///
 /// Evaluates each such expression on its own and compares it regardless of order, stores its
@@ -1772,6 +1830,8 @@ fn explained_by_map_order(
         }
         let name = format!("{MAP_ORDERED_METRIC}{n}");
         let mut restored = std::collections::BTreeSet::new();
+        let returns_histograms = go.matrix.iter().any(|s| !s.hists.is_empty());
+        let expected = with_final_labels(go.matrix.clone());
         for s in go.matrix {
             let mut labels = s.metric.clone();
             if s.drop_name {
@@ -1783,8 +1843,15 @@ fn explained_by_map_order(
                     part.expr
                 ));
             }
-            if !s.hists.is_empty() {
-                return Err(format!("{:?} returns histograms", part.expr));
+            let mut hists = Vec::new();
+            for h in &s.hists {
+                let Some(exact) = h.to_finite_float_histogram() else {
+                    return Err(format!(
+                        "{:?} returns a histogram that JSON cannot carry",
+                        part.expr
+                    ));
+                };
+                hists.push(GenHist::exact(h.t, exact));
             }
             let mut labels = s.metric;
             if let Some(original) = labels.insert("__name__".into(), name.clone()) {
@@ -1794,24 +1861,42 @@ fn explained_by_map_order(
             }
             let mut stored = GenSeries {
                 labels: labels.into_iter().collect(),
+                hists,
                 ..Default::default()
             };
             let values: BTreeMap<i64, u64> = s.floats.iter().map(|p| (p.t, p.bits)).collect();
             let mut t = steps.start_ms;
             while t <= steps.end_ms {
-                stored
-                    .floats
-                    .push((t, values.get(&t).copied().unwrap_or(STALE_NAN_BITS)));
+                if !stored.hists.iter().any(|h| h.t == t) {
+                    stored
+                        .floats
+                        .push((t, values.get(&t).copied().unwrap_or(STALE_NAN_BITS)));
+                }
                 t += steps.step_ms;
             }
             series.push(stored);
         }
-        q_now.expr.replace_range(
-            range,
-            &format!(
-                r#"label_replace(label_replace({name}, "__name__", "$1", "original_name", "(.*)"), "original_name", "", "", "")"#
-            ),
+        let replacement = format!(
+            r#"label_replace(label_replace({name}, "__name__", "$1", "original_name", "(.*)"), "original_name", "", "", "")"#
         );
+        if returns_histograms {
+            let stored = Q {
+                expr: replacement.clone(),
+                ..part.clone()
+            };
+            let go = go_results(engine, &series, std::slice::from_ref(&stored)).remove(0);
+            let got = rust(engine, &stored, &sorted_series(&series));
+            for (side, r) in [("Go", go), ("Rust", got)] {
+                let r = canonicalise(r, &stored.order());
+                if r.kind != "matrix" || with_final_labels(r.matrix) != expected {
+                    return Err(format!(
+                        "{side} does not read back the histograms of {:?}: {}",
+                        part.expr, r.error
+                    ));
+                }
+            }
+        }
+        q_now.expr.replace_range(range, &replacement);
     }
     let go = go_results(engine, &series, std::slice::from_ref(&q_now)).remove(0);
     let go = canonicalise(go, &order);
@@ -3350,6 +3435,92 @@ fn assert_no_failures(tally: &Tally) {
         tally.failures.len(),
         tally.failures.join("\n")
     );
+}
+
+/// Sweep seeds 32640016830 and 413150020084: `limitk` and `avg` see histograms in map order.
+#[test]
+fn map_order_proof_stores_histograms() {
+    oracle_bin_ready();
+    let mut rng = Rng::new(32_640_016_830);
+    let mut series = Vec::new();
+    for (i, (job, inst)) in [
+        ("a", "1"),
+        ("a", "2"),
+        ("a", "3"),
+        ("b", "1"),
+        ("b", "2"),
+        ("b", "3"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut s = GenSeries::new(&[("__name__", "h"), ("job", job), ("inst", inst)]);
+        s.hists = gen_hist_series(&mut rng, i as u64 % 2, 15_000, 40);
+        series.push(s);
+    }
+    let q = |expr: &str| Q {
+        expr: expr.into(),
+        start_ms: 0,
+        end_ms: 600_000,
+        step_ms: 60_000,
+        instant: false,
+        delayed: false,
+    };
+    let explain =
+        |expr: &str, rust: RustEval| explained_by_map_order("prometheus", &series, &q(expr), rust);
+    let exprs = [
+        "avg by (job) (h * 0.3)",
+        "limitk by (job) (2, h * 0.3)",
+        "limitk by (job) (2, info(h * 0.3))",
+        "avg by (job) (h * 0.3 or on(job, inst) count_over_time(h[1m]))",
+    ];
+    for expr in exprs {
+        assert_eq!(Ok(()), explain(expr, &rust_result), "{expr}");
+    }
+
+    type AppliesTo = fn(&str) -> bool;
+    let checks: [(AppliesTo, &str); 3] = [
+        (|e| !e.contains(MAP_ORDERED_METRIC), "differs on its own"),
+        (
+            |e| e.starts_with("label_replace("),
+            "Rust does not read back",
+        ),
+        (
+            |e| e.contains(MAP_ORDERED_METRIC) && !e.starts_with("label_replace("),
+            " differs",
+        ),
+    ];
+    let changes: [fn(&mut XHist); 5] = [
+        |h| h.schema += 1,
+        |h| h.pos_spans[0].offset += 1,
+        |h| h.pos_buckets[0] ^= 1,
+        |h| h.custom.push(1),
+        |h| h.reset_hint ^= 1,
+    ];
+    for expr in exprs {
+        for (applies, expected) in checks {
+            for change in changes {
+                let wrong = |engine: &str, q: &Q, series: &[GenSeries]| {
+                    let mut r = rust_result(engine, q, series);
+                    if applies(&q.expr) {
+                        let h = r.matrix.iter_mut().find_map(|s| s.hists.last_mut());
+                        change(h.expect("the result has histograms"));
+                    }
+                    r
+                };
+                let error = explain(expr, &wrong).unwrap_err();
+                assert!(error.contains(expected), "{expr}: {error}");
+            }
+        }
+    }
+
+    let h = xhist(0, &series[0].hists[0].to_float_histogram());
+    assert!(h.to_finite_float_histogram().is_some());
+    let nan = XHist {
+        sum: CANON_NAN,
+        ..h
+    };
+    assert!(nan.to_finite_float_histogram().is_none());
 }
 
 /// Sweep seed 1600199: `topk` picks among equal values in the map order of `info`.
