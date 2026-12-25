@@ -209,3 +209,109 @@ fn otlp_le_and_quantile_labels_match_go() {
     let compared = assert_same_as_go(&md, &ConversionOptions::default());
     assert!(compared > 7000, "{compared}");
 }
+
+fn string(rng: &mut Rng) -> String {
+    const CHARS: [char; 24] = [
+        'a', 'B', '7', ' ', '"', '\\', '/', '<', '>', '&', '\'', '\n', '\r', '\t', '\u{8}',
+        '\u{c}', '\u{1}', '\u{1f}', '\u{7f}', 'é', '\u{2028}', '\u{2029}', '\u{fffd}', '😀',
+    ];
+    (0..rng.below(8))
+        .map(|_| CHARS[rng.below(24) as usize])
+        .collect()
+}
+
+fn any_value(rng: &mut Rng, depth: u64) -> otlp::AnyValue {
+    use otlp::AnyValueValue as V;
+    let value = match rng.below(if depth == 0 { 9 } else { 14 }) {
+        0..=3 => V::DoubleValue(rng.double()),
+        4 => V::IntValue(rng.next() as i64 >> rng.below(64)),
+        5 => V::BoolValue(rng.below(2) == 0),
+        6 => V::StringValue(string(rng)),
+        7 => V::BytesValue(rng.next().to_le_bytes()[..rng.below(8) as usize].to_vec()),
+        8 if rng.below(4) == 0 => V::StringValueStrindex(1),
+        8 => return otlp::AnyValue { value: None },
+        9..=11 => V::ArrayValue(otlp::ArrayValue {
+            values: (0..rng.below(4))
+                .map(|_| any_value(rng, depth - 1))
+                .collect(),
+        }),
+        _ => V::KvlistValue(otlp::KeyValueList {
+            values: (0..rng.below(4))
+                .map(|_| attribute(&string(rng), any_value(rng, depth - 1)))
+                .collect(),
+        }),
+    };
+    otlp::AnyValue { value: Some(value) }
+}
+
+fn attribute(key: &str, value: otlp::AnyValue) -> otlp::KeyValue {
+    otlp::KeyValue {
+        key: key.into(),
+        value: Some(value),
+    }
+}
+
+fn attributes(rng: &mut Rng) -> Vec<otlp::KeyValue> {
+    ["a", "b.c", "d"]
+        .iter()
+        .map(|key| attribute(key, any_value(rng, 3)))
+        .collect()
+}
+
+fn exemplars(rng: &mut Rng) -> Vec<otlp::Exemplar> {
+    (1..=rng.below(4))
+        .map(|i| otlp::Exemplar {
+            filtered_attributes: attributes(rng),
+            time_unix_nano: i * 1_000_000,
+            value: Some(otlp::ExemplarValue::AsDouble(i as f64)),
+            trace_id: vec![i as u8; if rng.below(2) == 0 { 16 } else { 0 }],
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[test]
+fn otlp_attribute_labels_match_go() {
+    let mut rng = Rng(2);
+    let mut compared = 0;
+    for i in 0..60 {
+        let gauge = otlp::Gauge {
+            data_points: (0..100)
+                .map(|i| {
+                    let mut attributes = attributes(&mut rng);
+                    attributes.push(attribute(
+                        "i",
+                        otlp::AnyValue {
+                            value: Some(otlp::AnyValueValue::IntValue(i)),
+                        },
+                    ));
+                    otlp::NumberDataPoint {
+                        attributes,
+                        time_unix_nano: 1_000_000_000,
+                        exemplars: exemplars(&mut rng),
+                        value: Some(otlp::NumberValue::AsInt(1)),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+        };
+        let mut md = metrics_data(vec![metric("g", otlp::MetricData::Gauge(gauge))]);
+        let resource = &mut md.resource_metrics[0];
+        resource.resource.as_mut().unwrap().attributes =
+            ["service.name", "service.instance.id", "r", "other"]
+                .iter()
+                .map(|key| attribute(key, any_value(&mut rng, 3)))
+                .collect();
+        resource.scope_metrics[0].scope.as_mut().unwrap().attributes = attributes(&mut rng);
+        compared += assert_same_as_go(
+            &md,
+            &ConversionOptions {
+                promote_resource_attributes: vec!["r".into()],
+                promote_scope_metadata: i % 2 == 0,
+                allow_utf8: i % 3 == 0,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(compared >= 6000, "{compared}");
+}
