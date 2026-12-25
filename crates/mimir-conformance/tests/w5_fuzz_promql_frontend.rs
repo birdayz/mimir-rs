@@ -1909,6 +1909,10 @@ fn mqe_regression_queries_match_go() {
         run_differential(&format!("regression[ds{d}]"), &series, &queries, &mut tally);
     }
     assert_eq!(3 * queries.len(), tally.cases);
+    assert_no_mqe_failures(&tally);
+}
+
+fn assert_no_mqe_failures(tally: &Tally) {
     let failures: Vec<_> = tally
         .failures
         .iter()
@@ -1921,6 +1925,32 @@ fn mqe_regression_queries_match_go() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Sweep seeds on which the Rust MQE once differed from Go, one per cause.
+#[test]
+fn mqe_regression_seeds_match_go() {
+    oracle_bin_ready();
+    oracle_answers_prom_query_exact();
+    let mut tally = Tally::default();
+    for seed in [
+        100_001, 100_017, 100_038, 100_245, 100_541, 100_619, 100_916, 101_176, 101_323, 101_586,
+        101_592, 101_715,
+    ] {
+        let mut rng = Rng::new(seed);
+        for d in 0..3 {
+            let series = gen_dataset(&mut rng);
+            let queries = gen_queries(&mut rng, 80);
+            run_differential(
+                &format!("sweep{seed}[ds{d}]"),
+                &series,
+                &queries,
+                &mut tally,
+            );
+        }
+    }
+    assert_eq!(12 * 3 * 80, tally.cases);
+    assert_no_mqe_failures(&tally);
 }
 
 #[test]
