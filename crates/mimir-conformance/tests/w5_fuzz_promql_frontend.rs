@@ -2671,6 +2671,10 @@ const CLASSIC_REGRESSION_QUERIES: &[&str] = &[
     "quantile(scalar(sum(sparse)) / -10, g)",
     "limit_ratio(scalar(count(g)) / 4, g)",
     "topk(-1e30, g)",
+    "topk(-Inf, g)",
+    "bottomk(-1e20, g)",
+    "limitk(-1e20, g)",
+    "topk((time() - 60) * 1e20, g)",
     // Warnings of an instant query whose series only collide once their names are dropped.
     "histogram_quantiles(h, \"q\", -1, -1) or g",
     // Dropping the metric name of a series that has a label without a name.

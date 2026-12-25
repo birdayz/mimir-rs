@@ -345,33 +345,37 @@ fn p1_2_double_exponential_smoothing_invalid_factors_error() {
 }
 
 #[test]
-fn p1_3_aggregation_k_checks_int64_underflow_before_lt_one() {
+fn p1_3_aggregation_k_checks_lt_one_before_int64_underflow() {
     let q = Arc::new(StaticSeries::new(vec![series("up", &[], &[(60_000, 1.0)])]));
     let engine = Engine::new(EngineOpts {
         enable_experimental_functions: true,
         ..EngineOpts::default()
     });
-    for expr in ["topk(-Inf, up)", "bottomk(-1e20, up)", "limitk(-1e20, up)"] {
+    // promql/engine.go, rangeEvalAgg: nothing is returned if all values of k are less than one.
+    for expr in [
+        "topk(-Inf, up)",
+        "bottomk(-1e20, up)",
+        "limitk(-1e20, up)",
+        "topk(-1, up)",
+    ] {
         let res = engine
             .new_instant_query(q.clone(), None, expr, 60_000)
             .unwrap()
             .exec();
-        assert!(
-            matches!(res.error, Some(EngineError::InvalidQuery(ref msg)) if msg.contains("underflows int64")),
-            "{expr}: expected underflow error, got {:?}",
-            res
-        );
+        assert!(res.error.is_none(), "{expr}: {:?}", res.error);
+        match res.value.unwrap() {
+            Value::Vector(v) => assert!(v.is_empty(), "{expr}: {v:?}"),
+            other => panic!("{expr}: expected empty vector, got {other:?}"),
+        }
     }
-    // Ordinary negative k still returns empty vector.
     let res = engine
-        .new_instant_query(q, None, "topk(-1, up)", 60_000)
+        .new_range_query(q, None, "topk((time() - 60) * 1e20, up)", 0, 120_000, 60_000)
         .unwrap()
         .exec();
-    assert!(res.error.is_none());
-    match res.value.unwrap() {
-        Value::Vector(v) => assert!(v.is_empty()),
-        other => panic!("expected empty vector, got {other:?}"),
-    }
+    assert!(
+        matches!(res.error, Some(EngineError::InvalidQuery(ref msg)) if msg == "Scalar value -6e+21 underflows int64"),
+        "expected underflow error, got {res:?}"
+    );
 }
 
 #[test]
