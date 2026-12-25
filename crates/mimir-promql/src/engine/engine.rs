@@ -3,7 +3,7 @@
 //! Query construction, preprocessing, range/instant execution, selector and
 //! subquery evaluation, binary operations, aggregations, and result assembly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1881,6 +1881,24 @@ impl Evaluator {
         Ok(())
     }
 
+    /// Adds the result of one step to the output of Go's `rangeEval`.
+    fn append_step_result(
+        &self,
+        ts: i64,
+        result: Vector,
+        out: &mut SeriesAndTimestamps,
+    ) -> Result<(), EngineError> {
+        if self.start_timestamp != self.end_timestamp {
+            return result.into_iter().try_for_each(|s| out.append(ts, s));
+        }
+        if !self.enable_delayed_name_removal && vector_contains_same_label_set(&result) {
+            return Err(duplicate_labelset_error());
+        }
+        out.matrix
+            .extend(result.into_iter().map(|s| Series::from_sample(ts, s)));
+        Ok(())
+    }
+
     fn finish_range_eval(&mut self, original_num_samples: i64, matrix: &Matrix) {
         self.current_samples = original_num_samples + matrix_total_samples(matrix);
         self.stats.update_peak(self.current_samples);
@@ -2314,8 +2332,7 @@ impl Evaluator {
         let rhs_matrix = into_matrix(right)?;
         let mut temp_num_samples = self.current_samples;
         let steps = self.num_steps();
-        let mut result: Matrix = Vec::new();
-        let mut result_index: HashMap<u64, usize> = HashMap::new();
+        let mut result = SeriesAndTimestamps::default();
         let mut sig_ordinals: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut lhs_helpers = vec![0usize; lhs_matrix.len()];
         let mut rhs_helpers = vec![0usize; rhs_matrix.len()];
@@ -2402,45 +2419,14 @@ impl Evaluator {
                     b.position_range(),
                 )?,
             };
-            let mut seen_at_step: HashSet<u64> = HashSet::new();
-            for sample in out {
-                let raw_hash = sample.metric.hash();
-                if !seen_at_step.insert(raw_hash) {
-                    return Err(EngineError::InvalidQuery(
-                        "vector cannot contain metrics with the same labelset".to_string(),
-                    ));
-                }
-                let output_metric = sample.metric.clone();
-                let hash = output_metric.hash();
-                let idx = *result_index.entry(hash).or_insert_with(|| {
-                    result.push(Series {
-                        metric: output_metric.clone(),
-                        floats: Vec::new(),
-                        histograms: Vec::new(),
-                        drop_name: sample.drop_name,
-                    });
-                    result.len() - 1
-                });
-                if let Some(h) = sample.h {
-                    result[idx].histograms.push(HPoint { t: ts, h });
-                } else {
-                    result[idx].floats.push(FPoint { t: ts, f: sample.f });
-                }
-            }
             lhs_vec.clear();
             rhs_vec.clear();
-            let result_count = result
-                .iter()
-                .map(|s| {
-                    i64::from(s.floats.iter().any(|f| f.t == ts))
-                        + i64::from(s.histograms.iter().any(|h| h.t == ts))
-                })
-                .sum();
-            self.account_result_samples(result_count, &mut temp_num_samples)?;
+            self.account_result_samples(total_samples(&out), &mut temp_num_samples)?;
+            self.append_step_result(ts, out, &mut result)?;
             ts += self.interval.max(1);
         }
-        self.finish_range_eval(original_num_samples, &result);
-        Ok((Value::Matrix(result), warnings))
+        self.finish_range_eval(original_num_samples, &result.matrix);
+        Ok((Value::Matrix(result.matrix), warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3472,10 +3458,8 @@ impl Evaluator {
             }
             let original_num_samples = self.current_samples;
             let mut temp_num_samples = self.current_samples;
-            let mut out_matrix: Matrix = Vec::new();
-            let mut index: HashMap<u64, (usize, i64)> = HashMap::new();
+            let mut out = SeriesAndTimestamps::default();
             let mut ts = self.start_timestamp;
-            let mut step = 0usize;
             while ts <= self.end_timestamp {
                 self.check_context()?;
                 self.current_samples = temp_num_samples;
@@ -3493,67 +3477,12 @@ impl Evaluator {
                 let (result, annos) = call(&step_vecs, &[], &c.args, &mut enh);
                 warnings.merge(&annos);
                 self.account_result_samples(total_samples(&result), &mut temp_num_samples)?;
-                if self.start_timestamp == self.end_timestamp {
-                    if !self.enable_delayed_name_removal && vector_contains_same_label_set(&result)
-                    {
-                        return Err(EngineError::InvalidQuery(
-                            "vector cannot contain metrics with the same labelset".to_string(),
-                        ));
-                    }
-                    for s in &result {
-                        let mut series = Series {
-                            metric: s.metric.clone(),
-                            floats: Vec::new(),
-                            histograms: Vec::new(),
-                            drop_name: s.drop_name,
-                        };
-                        if let Some(h) = &s.h {
-                            series.histograms.push(HPoint {
-                                t: ts,
-                                h: h.clone(),
-                            });
-                        } else {
-                            series.floats.push(FPoint { t: ts, f: s.f });
-                        }
-                        out_matrix.push(series);
-                    }
-                } else {
-                    for s in result {
-                        let hash = s.metric.hash();
-                        let idx = if let Some((idx, last_ts)) = index.get_mut(&hash) {
-                            if *last_ts == ts {
-                                return Err(EngineError::InvalidQuery(
-                                    "vector cannot contain metrics with the same labelset"
-                                        .to_string(),
-                                ));
-                            }
-                            *last_ts = ts;
-                            *idx
-                        } else {
-                            let idx = out_matrix.len();
-                            out_matrix.push(Series {
-                                metric: s.metric.clone(),
-                                floats: Vec::new(),
-                                histograms: Vec::new(),
-                                drop_name: s.drop_name,
-                            });
-                            index.insert(hash, (idx, ts));
-                            idx
-                        };
-                        if let Some(h) = s.h {
-                            out_matrix[idx].histograms.push(HPoint { t: ts, h });
-                        } else {
-                            out_matrix[idx].floats.push(FPoint { t: ts, f: s.f });
-                        }
-                    }
-                }
+                self.append_step_result(ts, result, &mut out)?;
                 ts += self.interval.max(1);
-                step += 1;
             }
-            let _ = step;
-            self.finish_range_eval(original_num_samples, &out_matrix);
+            self.finish_range_eval(original_num_samples, &out.matrix);
             self.current_samples = self.current_samples.saturating_sub(subquery_samples);
-            return Ok((Value::Matrix(out_matrix), warnings));
+            return Ok((Value::Matrix(out.matrix), warnings));
         }
         let idx = matrix_arg_index.unwrap_or(0);
         let (sel_range_ns, vs_anchored, vs_smoothed, vs_offset_ns, vs_timestamp, series_list) =
@@ -3862,7 +3791,7 @@ impl Evaluator {
         let need_st = is_start_ts && self.use_start_timestamps;
         let original_num_samples = self.current_samples;
         let mut temp_num_samples = self.current_samples;
-        let mut out_matrix: Matrix = Vec::new();
+        let mut out = SeriesAndTimestamps::default();
         let mut warnings = Annotations::new();
         let mut ts = self.start_timestamp;
         let mut step = 0usize;
@@ -3925,35 +3854,12 @@ impl Evaluator {
             let (result, annos) = call(&[vector], &[], &c.args, &mut enh);
             warnings.merge(&annos);
             self.account_result_samples(total_samples(&result), &mut temp_num_samples)?;
-            for s in result {
-                let mut found = false;
-                for series in &mut out_matrix {
-                    if series.metric == s.metric {
-                        if let Some(h) = s.h.clone() {
-                            series.histograms.push(HPoint { t: ts, h });
-                        } else {
-                            series.floats.push(FPoint { t: ts, f: s.f });
-                        }
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    let mut series = Series::new(s.metric.clone());
-                    series.drop_name = s.drop_name;
-                    if let Some(h) = s.h {
-                        series.histograms.push(HPoint { t: ts, h });
-                    } else {
-                        series.floats.push(FPoint { t: ts, f: s.f });
-                    }
-                    out_matrix.push(series);
-                }
-            }
+            self.append_step_result(ts, result, &mut out)?;
             ts += self.interval.max(1);
             step += 1;
         }
-        self.finish_range_eval(original_num_samples, &out_matrix);
-        Ok((Value::Matrix(out_matrix), warnings))
+        self.finish_range_eval(original_num_samples, &out.matrix);
+        Ok((Value::Matrix(out.matrix), warnings))
     }
 
     fn eval_label_replace(&mut self, c: &mut Call) -> Result<(Value, Annotations), EngineError> {
@@ -4780,9 +4686,7 @@ impl Evaluator {
                                 .iter()
                                 .any(|p| s.histograms.iter().any(|q| q.t == p.t))
                         {
-                            return Err(EngineError::InvalidQuery(
-                                "vector cannot contain metrics with the same labelset".to_string(),
-                            ));
+                            return Err(duplicate_labelset_error());
                         }
                         existing.floats.append(&mut s.floats);
                         existing.histograms.append(&mut s.histograms);
@@ -4802,9 +4706,7 @@ impl Evaluator {
                     }
                 }
                 if vector_contains_same_label_set(&vec) {
-                    return Err(EngineError::InvalidQuery(
-                        "vector cannot contain metrics with the same labelset".to_string(),
-                    ));
+                    return Err(duplicate_labelset_error());
                 }
                 Ok(Value::Vector(vec))
             }
@@ -5035,6 +4937,41 @@ fn match_labels(metric: &Labels, on: bool, names: &[String]) -> Labels {
         let mut refs: Vec<&str> = names.iter().map(String::as_str).collect();
         refs.extend([METRIC_NAME, "__type__", "__unit__"]);
         metric.match_labels(false, &refs)
+    }
+}
+
+fn duplicate_labelset_error() -> EngineError {
+    EngineError::InvalidQuery("vector cannot contain metrics with the same labelset".to_string())
+}
+
+/// Go's map of `seriesAndTimestamp`: the output series of a range evaluation by label hash, each
+/// with the step it last got a sample at.
+#[derive(Default)]
+struct SeriesAndTimestamps {
+    matrix: Matrix,
+    index: HashMap<u64, (usize, i64)>,
+}
+
+impl SeriesAndTimestamps {
+    fn append(&mut self, ts: i64, sample: Sample) -> Result<(), EngineError> {
+        match self.index.entry(sample.metric.hash()) {
+            Entry::Occupied(mut entry) => {
+                let (i, last_ts) = entry.get_mut();
+                if *last_ts == ts {
+                    return Err(duplicate_labelset_error());
+                }
+                *last_ts = ts;
+                match sample.h {
+                    Some(h) => self.matrix[*i].histograms.push(HPoint { t: ts, h }),
+                    None => self.matrix[*i].floats.push(FPoint { t: ts, f: sample.f }),
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((self.matrix.len(), ts));
+                self.matrix.push(Series::from_sample(ts, sample));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5537,9 +5474,7 @@ fn merge_series_with_same_labelset(matrix: Matrix) -> Result<Matrix, EngineError
         if series.floats.windows(2).any(|w| w[0].t == w[1].t)
             || series.histograms.windows(2).any(|w| w[0].t == w[1].t)
         {
-            return Err(EngineError::InvalidQuery(
-                "vector cannot contain metrics with the same labelset".to_string(),
-            ));
+            return Err(duplicate_labelset_error());
         }
         let mut fi = 0;
         let mut hi = 0;

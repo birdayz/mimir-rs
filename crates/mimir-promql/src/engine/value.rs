@@ -39,6 +39,16 @@ impl Series {
         }
     }
 
+    pub(super) fn from_sample(t: i64, sample: Sample) -> Self {
+        let mut series = Self::new(sample.metric);
+        series.drop_name = sample.drop_name;
+        match sample.h {
+            Some(h) => series.histograms.push(HPoint { t, h }),
+            None => series.floats.push(FPoint { t, f: sample.f }),
+        }
+        series
+    }
+
     pub fn total_samples(&self) -> i64 {
         self.floats.len() as i64 + self.histograms.iter().map(|h| h.size() as i64).sum::<i64>()
     }
