@@ -1,7 +1,7 @@
 //! Ported from github.com/grafana/mimir/pkg/streamingpromql/operators/aggregations/topkbottomk/instant_query.go.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use mimir_promql::posrange::PositionRange;
@@ -295,19 +295,24 @@ impl InstantQuery {
         inner: &[SeriesMetadata],
     ) -> Result<Vec<SeriesMetadata>, Error> {
         let group_key = group_labels_bytes_func(&self.grouping, self.without);
-        let mut groups: BTreeMap<Vec<u8>, InstantQueryGroup> = BTreeMap::new();
-        let mut series_to_groups: Vec<Vec<u8>> = Vec::with_capacity(inner.len());
+        // A small Go map iterates in insertion order from a random start, so another order can give a
+        // sum that Go never returns.
+        let mut groups: Vec<InstantQueryGroup> = Vec::new();
+        let mut group_index: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut series_to_groups: Vec<usize> = Vec::with_capacity(inner.len());
         for metadata in inner {
-            let key = group_key(&metadata.labels);
-            let group = groups
-                .entry(key.clone())
-                .or_insert_with(|| InstantQueryGroup {
-                    series_count: 0,
-                    nan_count: 0,
-                    series: Vec::new(),
+            let group = *group_index
+                .entry(group_key(&metadata.labels))
+                .or_insert_with(|| {
+                    groups.push(InstantQueryGroup {
+                        series_count: 0,
+                        nan_count: 0,
+                        series: Vec::new(),
+                    });
+                    groups.len() - 1
                 });
-            group.series_count += 1;
-            series_to_groups.push(key);
+            groups[group].series_count += 1;
+            series_to_groups.push(group);
         }
         let mut output_count = 0usize;
         for (idx, metadata) in inner.iter().enumerate() {
@@ -316,19 +321,15 @@ impl InstantQuery {
             if !data.histograms.is_empty() {
                 self.emit_ignored_histograms_annotation();
             }
-            let key = &series_to_groups[idx];
+            let group = &mut groups[series_to_groups[idx]];
             if data.floats.is_empty() {
-                if let Some(group) = groups.get_mut(key) {
-                    group.series_count = group.series_count.saturating_sub(1);
-                }
+                group.series_count = group.series_count.saturating_sub(1);
                 put_series_data(data, &self.tracker);
                 continue;
             }
             let value = data.floats[0].f;
-            if let Some(group) = groups.get_mut(key) {
-                if self.accumulate_value(metadata.clone(), value, group) {
-                    output_count += 1;
-                }
+            if self.accumulate_value(metadata.clone(), value, group) {
+                output_count += 1;
             }
             put_series_data(data, &self.tracker);
         }
@@ -337,7 +338,7 @@ impl InstantQuery {
         self.values = get_f64_slice(output_count, &self.tracker)?;
         self.values.resize(output_count, f64::NAN);
         let mut first_output_series_index_for_next_group = 0usize;
-        for (_, mut group) in groups {
+        for mut group in groups {
             if group.series.is_empty() {
                 continue;
             }

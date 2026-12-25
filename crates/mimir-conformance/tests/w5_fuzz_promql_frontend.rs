@@ -3488,6 +3488,33 @@ fn classic_regression_queries_match_go() {
     assert_no_failures(&tally);
 }
 
+/// A small Go map iterates in insertion order from a random start. All these orders of the groups
+/// give one result here, and the order of their labels gives another one.
+#[test]
+fn map_ordered_groups_keep_the_input_order_like_go() {
+    oracle_bin_ready();
+    let new = |name: &str, i: usize, group: &str, v: f64| {
+        let i = i.to_string();
+        let mut s = GenSeries::new(&[("__name__", name), ("a", &i), ("group", group)]);
+        s.floats = (0..=5).map(|step| (step * 60_000, v.to_bits())).collect();
+        s
+    };
+    let values = [4.0, 12.25, 30.25, 20.25, 6.25, 6.25, 1.0, 2.25, 20.25, 0.0];
+    let mut series: Vec<_> = (0..10).map(|i| new("m", i, "a", values[i])).collect();
+    let groups = ["a", "b", "c", "d", "e", "g", "f", "h"];
+    let values = [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 1.0, 1.0];
+    series.extend((0..8).map(|i| new("n", i, groups[i], values[i])));
+    let queries = regression_cases(&[
+        "stddev(count_values(\"v\", m))",
+        "stddev(topk by (group) (1, n))",
+        "stddev(bottomk by (group) (1, n))",
+    ]);
+    let mut tally = Tally::default();
+    run_differential("map-ordered-groups", &series, &queries, &mut tally);
+    assert_eq!(queries.len(), tally.cases);
+    assert_no_failures(&tally);
+}
+
 #[test]
 fn fuzz_mqe_extended_syntax_vs_go() {
     run_fuzz_on(&MQE_ENGINES, true, "extended", 0xE87, 4, 80);

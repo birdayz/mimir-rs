@@ -1,6 +1,6 @@
 //! Ported from github.com/grafana/mimir/pkg/streamingpromql/operators/aggregations/count_values.go.
 
-use std::collections::BTreeMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
 use mimir_promql::posrange::PositionRange;
@@ -20,6 +20,14 @@ use crate::types::pool::{
 struct CountValuesSeries {
     labels: Labels,
     count: Vec<i64>,
+}
+
+/// The output series in the order they were first seen. A small Go map iterates in this order from a
+/// random start, so another order can give a sum that Go never returns.
+#[derive(Default)]
+struct Accumulator {
+    series: Vec<CountValuesSeries>,
+    index: HashMap<Vec<u8>, usize>,
 }
 
 pub struct CountValues {
@@ -170,7 +178,7 @@ impl CountValues {
         &mut self,
         inner: &[SeriesMetadata],
     ) -> Result<Vec<SeriesMetadata>, Error> {
-        let mut accumulator: BTreeMap<Vec<u8>, CountValuesSeries> = BTreeMap::new();
+        let mut accumulator = Accumulator::default();
         for metadata in inner {
             crate::evaluator::cancellation::check()?;
             let data = self.inner.next_series()?;
@@ -191,9 +199,9 @@ impl CountValues {
             crate::types::pool::put_hpoint_slice(&mut histograms, &self.tracker);
         }
 
-        let mut metadata_out = get_series_metadata_slice(accumulator.len(), &self.tracker)?;
-        self.series = Vec::with_capacity(accumulator.len());
-        for (_, mut series) in accumulator {
+        let mut metadata_out = get_series_metadata_slice(accumulator.series.len(), &self.tracker)?;
+        self.series = Vec::with_capacity(accumulator.series.len());
+        for mut series in accumulator.series {
             self.tracker
                 .increase_memory_consumption_for_labels_compat(&series.labels)?;
             let mut points = get_fpoint_slice(series.count.len(), &self.tracker)?;
@@ -223,22 +231,22 @@ impl CountValues {
         metadata: &SeriesMetadata,
         t: i64,
         value: &str,
-        accumulator: &mut BTreeMap<Vec<u8>, CountValuesSeries>,
+        accumulator: &mut Accumulator,
     ) -> Result<(), Error> {
         let labels = self.compute_output_labels(&metadata.labels, value);
         let mut key = Vec::new();
         labels.bytes(&mut key);
-        let series = match accumulator.entry(key) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
+        let series = match accumulator.index.entry(key) {
+            Entry::Vacant(entry) => {
                 let mut count = get_int_slice(self.time_range.step_count, &self.tracker)?;
                 count.resize(self.time_range.step_count, 0);
-                entry.insert(CountValuesSeries {
-                    labels: labels.clone(),
-                    count,
-                })
+                entry.insert(accumulator.series.len());
+                accumulator.series.push(CountValuesSeries { labels, count });
+                accumulator.series.len() - 1
             }
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Occupied(entry) => *entry.get(),
         };
+        let series = &mut accumulator.series[series];
         let idx = self.time_range.point_index(t) as usize;
         if let Some(count) = series.count.get_mut(idx) {
             *count += 1;

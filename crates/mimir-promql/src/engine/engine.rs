@@ -2686,7 +2686,10 @@ impl Evaluator {
                 self.check_context()?;
                 self.current_samples = temp_num_samples;
                 let (vec, _) = gather_vector(&input, ts, &vec![0; input.len()]);
-                let mut counts: BTreeMap<Vec<u8>, (Labels, u64)> = BTreeMap::new();
+                // A small Go map iterates in insertion order from a random start, so another order
+                // can give a sum that Go never returns.
+                let mut counts: Vec<(Labels, u64)> = Vec::new();
+                let mut count_index: HashMap<Labels, usize> = HashMap::new();
                 for sample in vec {
                     let label_val = if let Some(h) = &sample.h {
                         h.to_string()
@@ -2697,13 +2700,14 @@ impl Evaluator {
                     b.set(&value_label, &label_val);
                     let with_value = b.labels();
                     let metric = generate_grouping_labels(&with_value, a.without, &grouping);
-                    let entry = counts
-                        .entry(metric.as_bytes().to_vec())
-                        .or_insert((metric, 0));
-                    entry.1 += 1;
+                    let i = *count_index.entry(metric).or_insert_with_key(|metric| {
+                        counts.push((metric.clone(), 0));
+                        counts.len() - 1
+                    });
+                    counts[i].1 += 1;
                 }
                 let emitted = counts.len() as i64;
-                for (_, (metric, count)) in counts {
+                for (metric, count) in counts {
                     let h = metric.hash();
                     let idx = *index.entry(h).or_insert_with(|| {
                         result.push(Series::new(metric.clone()));
