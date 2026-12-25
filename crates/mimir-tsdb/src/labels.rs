@@ -1816,6 +1816,8 @@ pub mod prom_regexp {
     use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
     use smallvec::SmallVec;
 
+    use mimir_common::gosort;
+
     use crate::go_regexp_syntax;
     use crate::matcher::MatcherError;
 
@@ -2239,15 +2241,12 @@ pub mod prom_regexp {
                     si.is_some() && fi == f0
                 });
             if ok_to_sort {
-                sub.sort_by(|a, b| {
-                    let (Some(la), _) = leading_string(a) else {
-                        return std::cmp::Ordering::Equal;
-                    };
-                    let (Some(lb), _) = leading_string(b) else {
-                        return std::cmp::Ordering::Equal;
-                    };
+                // Not a total order ("a" equals both "ab" and "ac"), on which `slice::sort_by` panics.
+                gosort::stable_sort_by(&mut sub, |a, b| {
+                    let (la, lb) = (leading_string(a).0, leading_string(b).0);
+                    let (la, lb) = (la.unwrap_or_default(), lb.unwrap_or_default());
                     let pref = la.len().min(lb.len());
-                    la[..pref].cmp(&lb[..pref])
+                    la[..pref] < lb[..pref]
                 });
             }
         }
@@ -2945,17 +2944,15 @@ pub mod prom_regexp {
                     .extend_from_slice(&['\t', '\n', '\x0c', '\r', ' ', ' ']);
                 (cc, next_pos)
             }
-            'w' => {
+            'w' | 'W' => {
                 let mut cc = SyntaxRegexp::new(SyntaxOp::CharClass, flags);
+                cc.negated = next_ch == 'W';
                 cc.runes
                     .extend_from_slice(&['0', '9', 'A', 'Z', '_', '_', 'a', 'z']);
-                (cc, next_pos)
-            }
-            'W' => {
-                let mut cc = SyntaxRegexp::new(SyntaxOp::CharClass, flags);
-                cc.negated = true;
-                cc.runes
-                    .extend_from_slice(&['0', '9', 'A', 'Z', '_', '_', 'a', 'z']);
+                if (flags & FLAG_FOLD_CASE) != 0 {
+                    cc.runes
+                        .extend_from_slice(&['\u{17f}', '\u{17f}', '\u{212a}', '\u{212a}']);
+                }
                 (cc, next_pos)
             }
             'n' => lit_char('\n', flags, next_pos),

@@ -319,6 +319,34 @@ mod tests {
     }
 
     #[test]
+    fn alternatives_that_are_prefixes_of_each_other_do_not_panic() {
+        let pattern = "(?i)42A\u{c9}|abb\u{1f680}|42\u{e9}B|abB|1bK|\u{3c3}\u{e9}\u{e9}|\u{c9}aab|\u{3c2}\u{1f680}b|\
+                       kK\u{3c2}|a\\.b\u{e9}1|abB\u{3c3}|a\\.b42A|s\u{e9}\u{1f680}|\u{e9}aA|a\\.b42\u{c9}|\u{17f}abK|\
+                       42ba|42K\u{3c3}|\u{3c3}1a|\u{1f680}a\\.ba\\.b|-\u{17f}B";
+        let m = LabelMatcher::new(MatchType::RegexMatch, "x", pattern).unwrap();
+        for s in ["ABB", "abb\u{1f680}", "abb\u{3a3}", "42BA", "-sb", "a.b42a"] {
+            assert!(m.matches(s), "{s:?}");
+        }
+        assert!(!m.matches("abbx"));
+    }
+
+    #[test]
+    fn case_insensitive_word_class_folds_inside_alternations() {
+        for (pattern, yes) in [
+            (r"a|(?i)\w", true),
+            (r"{(?i)|\w", true),
+            (r"-|(?i)\W", false),
+            (r"a|(?i:\w)", true),
+            (r"a|\w", false),
+        ] {
+            let m = LabelMatcher::new(MatchType::RegexMatch, "x", pattern).unwrap();
+            for s in ["\u{17f}", "\u{212a}"] {
+                assert_eq!(m.matches(s), yes, "{pattern} on {s:?}");
+            }
+        }
+    }
+
+    #[test]
     fn long_case_insensitive_alternations_use_simple_folding() {
         let words = ["\u{3c3}x", "k1", "\u{e9}t", "s-"];
         let values: Vec<String> = (0..20).map(|i| format!("{}{i}", words[i % 4])).collect();
