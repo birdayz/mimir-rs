@@ -992,7 +992,7 @@ impl<'v, 'a> BorrowedTimeSeriesView<'v, 'a> {
     /// Length of the RW1 `TimeSeries` message that [`Self::encode_rw1`] writes: exactly
     /// `prost::Message::encoded_len(&self.to_owned_timeseries())`.
     pub fn rw1_encoded_len(&self) -> usize {
-        if self.meta.exemplars.len() > 0 || self.meta.histograms.len() > 0 {
+        if !self.meta.exemplars.is_empty() || !self.meta.histograms.is_empty() {
             return prost::Message::encoded_len(&self.to_owned_timeseries());
         }
         let mut len = 0usize;
@@ -1014,7 +1014,7 @@ impl<'v, 'a> BorrowedTimeSeriesView<'v, 'a> {
     /// [`Self::to_owned_timeseries`].
     pub fn encode_rw1(&self, buf: &mut impl prost::bytes::BufMut) {
         use prost::encoding::encode_varint;
-        if self.meta.exemplars.len() > 0 || self.meta.histograms.len() > 0 {
+        if !self.meta.exemplars.is_empty() || !self.meta.histograms.is_empty() {
             prost::Message::encode_raw(&self.to_owned_timeseries(), buf);
             return;
         }
