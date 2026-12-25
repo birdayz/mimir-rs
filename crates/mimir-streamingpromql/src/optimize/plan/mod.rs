@@ -1,6 +1,7 @@
 //! Ported from github.com/grafana/mimir/pkg/streamingpromql/optimize/plan.
 
 pub mod commonsubexpressionelimination;
+pub(crate) mod core_passes;
 pub mod kinds;
 pub mod model;
 pub mod multiaggregation;
