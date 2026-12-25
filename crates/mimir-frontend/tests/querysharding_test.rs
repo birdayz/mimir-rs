@@ -1164,6 +1164,65 @@ fn test_query_sharding_should_return_error_on_downstream_handler_failure() {
     );
 }
 
+/// Go evaluates `lhs + rhs` without reading `rhs` if `lhs` is empty (OneToOneVectorVectorBinaryOperation,
+/// SeriesMetadata), so an error of its embedded query is never seen.
+#[test]
+fn error_of_an_unread_embedded_query_is_ignored() {
+    let run = |query: &str| {
+        let handler =
+            mimir_frontend::querymiddleware::querysharding::new_query_sharding_middleware(
+                Arc::new(sharder(
+                    MockLimits {
+                        total_shards: 2,
+                        ..Default::default()
+                    },
+                    0,
+                )),
+            )
+            .wrap(Arc::new(|_: &Context, req: &MetricsQueryRequest| {
+                let query = req.get_query();
+                if query.contains("broken") {
+                    return Err(MiddlewareError::from("some err"));
+                }
+                let samples: &[(i64, f64)] = if query.contains("empty") {
+                    &[]
+                } else {
+                    &[(1000, 1.0)]
+                };
+                let mut response = child("matrix", samples);
+                if samples.is_empty() {
+                    response.data.as_mut().unwrap().result.clear();
+                }
+                Ok(mimir_frontend::querymiddleware::roundtrip::Response::Prometheus(response))
+            }));
+        let request = MetricsQueryRequest::Range(
+            mimir_frontend::querymiddleware::PrometheusRangeQueryRequest {
+                start: 1000,
+                end: 3000,
+                step: 1000,
+                query_expr: Some(parse(query)),
+                ..Default::default()
+            },
+        );
+        handler
+            .do_req(&Context::background().with_tenant("test"), &request)
+            .map(|r| {
+                let r = r.get_prometheus_response().unwrap().clone();
+                r.data.unwrap().result.len()
+            })
+            .map_err(|err| err.to_string())
+    };
+    assert_eq!(run("sum(empty) + sum(broken)"), Ok(0));
+    assert_eq!(run("sum(broken) + sum(empty)"), Err("some err".into()));
+    assert_eq!(run("sum(full) + sum(broken)"), Err("some err".into()));
+    // group_left reads the right side first.
+    assert_eq!(run("sum(broken) * on() group_left sum(empty)"), Ok(0));
+    assert_eq!(
+        run("sum(empty) * on() group_left sum(broken)"),
+        Err("some err".into())
+    );
+}
+
 // Upstream: pkg/frontend/querymiddleware/querysharding_test.go::TestQuerySharding_ShouldReturnErrorInCorrectFormat
 #[test]
 fn test_query_sharding_should_return_error_in_correct_format() {

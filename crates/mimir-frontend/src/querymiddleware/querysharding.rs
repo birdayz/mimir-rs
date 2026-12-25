@@ -12,10 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 mod materialized;
-#[allow(unused_imports)]
-pub(crate) use materialized::{
-    evaluate_materialized, evaluate_materialized_with_expr, MaterializedEngine,
-};
+pub(crate) use materialized::{evaluate_embedded_results, MaterializedEngine};
 
 use super::astmapper::{
     astmapper::MapContext,
@@ -660,21 +657,29 @@ fn execute_sharded_query_inner(
     }
 
     let cancel = super::roundtrip::Cancellation::child_of(ctx.cancellation.as_ref());
-    let run = Arc::new(ShardRun {
-        req: req.clone(),
-        child_ctx: ctx.clone().with_cancellation(cancel.clone()),
-        cancel: cancel.clone(),
-        first_error: parking_lot::Mutex::new(None),
-        limiter: shard_fanout_limiter(ctx),
-    });
+    // An error only stops the other shards of its selector: the query fails only if the engine reads
+    // that selector, and which ones it reads depends on the results (group_left, `topk(0, ..)`).
+    let runs: Vec<Arc<ShardRun>> = selectors
+        .iter()
+        .map(|_| {
+            let cancel = super::roundtrip::Cancellation::child_of(Some(&cancel));
+            Arc::new(ShardRun {
+                req: req.clone(),
+                child_ctx: ctx.clone().with_cancellation(cancel.clone()),
+                cancel,
+                first_error: parking_lot::Mutex::new(None),
+                limiter: shard_fanout_limiter(ctx),
+            })
+        })
+        .collect();
     let parallelism = tasks_input.len().min(32);
     let selector_indexes: Vec<usize> = tasks_input.iter().map(|(index, _)| *index).collect();
     let responses: Vec<Option<Response>> = match next {
         NextHandler::Shared(next) => {
             let tasks: Vec<Box<dyn FnOnce() -> Option<Response> + Send + 'static>> = tasks_input
                 .into_iter()
-                .map(|(_, query_expr)| {
-                    let (run, next) = (run.clone(), next.clone());
+                .map(|(selector_index, query_expr)| {
+                    let (run, next) = (runs[selector_index].clone(), next.clone());
                     Box::new(move || run.run(query_expr, next.as_ref()))
                         as Box<dyn FnOnce() -> Option<Response> + Send + 'static>
                 })
@@ -687,10 +692,10 @@ fn execute_sharded_query_inner(
             std::thread::scope(|scope| {
                 for _ in 0..parallelism.max(1) {
                     scope.spawn(|| loop {
-                        let Some((slot, (_, query_expr))) = queue.lock().next() else {
+                        let Some((slot, (selector_index, query_expr))) = queue.lock().next() else {
                             break;
                         };
-                        let response = run.run(query_expr, next);
+                        let response = runs[selector_index].run(query_expr, next);
                         out.lock().push((slot, response));
                     });
                 }
@@ -700,16 +705,17 @@ fn execute_sharded_query_inner(
             out.into_iter().map(|(_, response)| response).collect()
         }
     };
-    if let Some(err) = run.first_error.lock().take() {
-        return Err(err);
-    }
-
-    let mut streams_per_selector: Vec<Vec<SampleStream>> =
-        (0..selectors.len()).map(|_| Vec::new()).collect();
+    let mut result_per_selector: Vec<Result<Vec<SampleStream>, MiddlewareError>> = runs
+        .iter()
+        .map(|run| run.first_error.lock().take().map_or(Ok(Vec::new()), Err))
+        .collect();
     let mut headers = Vec::new();
     let mut warnings = Vec::new();
     let mut infos = Vec::new();
     for (selector_index, response) in selector_indexes.iter().zip(responses) {
+        let Ok(streams) = &mut result_per_selector[*selector_index] else {
+            continue;
+        };
         let Some(response) = response else {
             let cause = cancel
                 .cause()
@@ -725,16 +731,15 @@ fn execute_sharded_query_inner(
                 "error invalid response type: expected a Prometheus response",
             ));
         };
-        streams_per_selector[*selector_index]
-            .extend(checked_response_data(response.data, &response.error)?.result);
+        streams.extend(checked_response_data(response.data, &response.error)?.result);
         headers.append(&mut response.headers);
         warnings.extend(remove_all_annotation_position_information(
             &response.warnings,
         ));
         infos.extend(remove_all_annotation_position_information(&response.infos));
     }
-    let entries: Vec<_> = selectors.into_iter().zip(streams_per_selector).collect();
-    let mut response = evaluate_materialized_with_expr(req, Some(expr), entries, engine)?;
+    let results = selectors.into_iter().zip(result_per_selector).collect();
+    let mut response = evaluate_embedded_results(req, Some(expr), results, engine)?;
     if let Response::Prometheus(prom) = &mut response {
         prom.warnings.append(&mut warnings);
         prom.infos.append(&mut infos);

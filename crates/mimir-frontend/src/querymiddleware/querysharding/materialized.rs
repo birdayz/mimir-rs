@@ -90,8 +90,18 @@ impl MaterializedEngine {
     }
 }
 
+/// The results of the embedded queries, or the error of one that failed. Go only returns that error
+/// if the engine reads the series: `sum(empty) + sum(broken)` is empty.
+pub(crate) type EmbeddedResults = Vec<(
+    Vec<LabelMatcher>,
+    Result<Vec<SampleStream>, MiddlewareError>,
+)>;
+
 #[derive(Clone)]
-struct Materialized(Arc<HashMap<SelectorKey, Vec<SampleStream>>>);
+struct Materialized {
+    results: Arc<HashMap<SelectorKey, Result<Vec<SampleStream>, MiddlewareError>>>,
+    read_error: Arc<parking_lot::Mutex<Option<MiddlewareError>>>,
+}
 
 enum Point {
     Float(i64, f64),
@@ -101,8 +111,19 @@ enum Point {
 impl Materialized {
     /// The series of `shardedQuerier.Select`, in the sample order of `concreteSeriesIterator`
     /// (pkg/storage/series/series_set.go): at equal timestamps the histogram comes first.
-    fn select(&self, matchers: &[LabelMatcher], step: i64) -> Option<Vec<(Labels, Vec<Point>)>> {
-        let streams = self.0.get(&selector_key(matchers))?;
+    fn select(
+        &self,
+        matchers: &[LabelMatcher],
+        step: i64,
+    ) -> Result<Vec<(Labels, Vec<Point>)>, String> {
+        let streams = match self.results.get(&selector_key(matchers)) {
+            Some(Ok(streams)) => streams,
+            Some(Err(err)) => {
+                self.read_error.lock().get_or_insert_with(|| err.clone());
+                return Err(err.to_string());
+            }
+            None => return Err(NO_EMBEDDED_QUERIES.to_string()),
+        };
         let set = new_series_set_from_embedded_queries_results(std::slice::from_ref(streams), step);
         let series = set.series.into_iter().map(|s| {
             let labels = Labels::from_labels(
@@ -129,7 +150,7 @@ impl Materialized {
             points.extend(floats.map(|f| Point::Float(f.timestamp_ms, f.value)));
             (labels, points)
         });
-        Some(series.collect())
+        Ok(series.collect())
     }
 }
 
@@ -152,10 +173,9 @@ impl Querier for Materialized {
         hints: &SelectHints,
         matchers: &[LabelMatcher],
     ) -> Box<dyn SeriesSet> {
-        let Some(series) = Materialized::select(self, matchers, hints.step) else {
-            return Box::new(
-                VecSeriesSet::new(Vec::new()).with_error(NO_EMBEDDED_QUERIES.to_string()),
-            );
+        let series = match Materialized::select(self, matchers, hints.step) {
+            Ok(series) => series,
+            Err(err) => return Box::new(VecSeriesSet::new(Vec::new()).with_error(err)),
         };
         let series = series.into_iter().map(|(labels, points)| {
             let samples = points
@@ -195,9 +215,8 @@ impl mqe::StorageQuerier for Materialized {
         hints: &mqe::SelectHints,
         matchers: &[LabelMatcher],
     ) -> Result<Box<dyn mqe::StorageSeriesSet>, mimir_streamingpromql::types::Error> {
-        let series = Materialized::select(self, matchers, hints.step).ok_or_else(|| {
-            mimir_streamingpromql::types::Error::Message(NO_EMBEDDED_QUERIES.to_string())
-        })?;
+        let series = Materialized::select(self, matchers, hints.step)
+            .map_err(mimir_streamingpromql::types::Error::Message)?;
         let series = series.into_iter().map(|(labels, points)| {
             let samples = points
                 .into_iter()
@@ -234,6 +253,7 @@ impl mqe::StorageSeriesSet for MaterializedSeriesSet {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_materialized(
     req: &MetricsQueryRequest,
     entries: Vec<(Vec<LabelMatcher>, Vec<SampleStream>)>,
@@ -260,22 +280,57 @@ pub(crate) fn evaluate_materialized_with_expr(
     }
 }
 
+/// Like [`evaluate_materialized_with_expr`] for embedded queries of which some may have failed.
+pub(crate) fn evaluate_embedded_results(
+    req: &MetricsQueryRequest,
+    parsed_expr: Option<&Expr>,
+    results: EmbeddedResults,
+    engine: &MaterializedEngine,
+) -> HandlerResult {
+    if results.iter().all(|(_, result)| result.is_ok()) {
+        let entries = results
+            .into_iter()
+            .filter_map(|(matchers, result)| Some((matchers, result.ok()?)))
+            .collect();
+        return evaluate_materialized_with_expr(req, parsed_expr, entries, engine);
+    }
+    match parsed_expr {
+        Some(expr) => evaluate_results_with_engine(&req.with_expr(expr.clone())?, results, engine),
+        None => evaluate_results_with_engine(req, results, engine),
+    }
+}
+
 fn evaluate_with_engine(
     req: &MetricsQueryRequest,
     entries: Vec<(Vec<LabelMatcher>, Vec<SampleStream>)>,
     engine: &MaterializedEngine,
 ) -> HandlerResult {
-    let storage = Materialized(Arc::new(
-        entries
-            .into_iter()
-            .map(|(matchers, streams)| (selector_key(&matchers), streams))
-            .collect(),
-    ));
-    let (result_type, result, warnings, infos) = match &engine.kind {
-        EngineKind::Prometheus(engine) => evaluate_with_prometheus_engine(req, storage, engine)?,
-        EngineKind::Mimir(Ok(engine)) => evaluate_with_mimir_engine(req, storage, engine)?,
-        EngineKind::Mimir(Err(err)) => return Err(MiddlewareError::internal(err.clone())),
+    let results = entries.into_iter().map(|(m, streams)| (m, Ok(streams)));
+    evaluate_results_with_engine(req, results.collect(), engine)
+}
+
+fn evaluate_results_with_engine(
+    req: &MetricsQueryRequest,
+    results: EmbeddedResults,
+    engine: &MaterializedEngine,
+) -> HandlerResult {
+    let read_error = Arc::default();
+    let storage = Materialized {
+        results: Arc::new(
+            results
+                .into_iter()
+                .map(|(matchers, result)| (selector_key(&matchers), result))
+                .collect(),
+        ),
+        read_error: Arc::clone(&read_error),
     };
+    let evaluated = match &engine.kind {
+        EngineKind::Prometheus(engine) => evaluate_with_prometheus_engine(req, storage, engine),
+        EngineKind::Mimir(Ok(engine)) => evaluate_with_mimir_engine(req, storage, engine),
+        EngineKind::Mimir(Err(err)) => Err(MiddlewareError::internal(err.clone())),
+    };
+    let (result_type, result, warnings, infos) =
+        evaluated.map_err(|err| read_error.lock().take().unwrap_or(err))?;
     Ok(Response::Prometheus(PrometheusResponse {
         status: "success".into(),
         data: Some(PrometheusData {

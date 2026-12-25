@@ -4383,6 +4383,34 @@ fn fe_gen_cases(rng: &mut Rng, random_count: usize) -> Vec<FeCase> {
             exact: false,
         });
     }
+    // Queries of which one embedded query fails. BAD only fails when it is evaluated, and it can be
+    // sharded. If one side cannot be sharded, Go sends the whole query downstream.
+    for expr in [
+        "sum(nonexistent) + sum(BAD)",
+        "sum(BAD) + sum(nonexistent)",
+        "sum(c) + sum(BAD)",
+        "sum(BAD) * on() group_left sum(nonexistent)",
+        "sum(nonexistent) * on() group_left sum(BAD)",
+        "topk(0, sum by (job) (BAD))",
+        "sum(BAD) unless sum(nonexistent)",
+        "sum(nonexistent) unless sum(BAD)",
+        "sum(BAD) and sum(nonexistent)",
+        "sum(nonexistent) and sum(BAD)",
+        "sum(nonexistent) or sum(BAD)",
+        "sum(BAD) or sum(nonexistent)",
+        "sum(nonexistent) > scalar(sum(BAD))",
+        "histogram_quantile(scalar(sum(BAD)), sum by (le) (nonexistent))",
+    ] {
+        for range in [None, Some((60_000, 300_000, 60_000))] {
+            cases.push(FeCase {
+                expr: expr.replace("BAD", r#"label_replace(c, "x", "$1", "job", "(")"#),
+                range,
+                instant_t: 300_000,
+                no_store: true,
+                exact: true,
+            });
+        }
+    }
     cases
 }
 

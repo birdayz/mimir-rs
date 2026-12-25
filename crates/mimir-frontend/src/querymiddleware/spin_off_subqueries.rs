@@ -12,9 +12,9 @@ use super::astmapper::{
 };
 use super::codec::MAX_RESOLUTION_POINTS;
 use super::limits::Limits;
-use super::model_extra::PrometheusRangeQueryRequest;
+use super::model_extra::{PrometheusInstantQueryRequest, PrometheusRangeQueryRequest};
 use super::querysharding::{
-    evaluate_materialized, remove_all_annotation_position_information, remove_duplicates,
+    evaluate_embedded_results, remove_all_annotation_position_information, remove_duplicates,
     MaterializedEngine,
 };
 use super::roundtrip::{
@@ -247,60 +247,16 @@ fn execute(
         ));
     };
     let mut metadata = Metadata::default();
-    let mut entries = Vec::new();
+    let mut results = Vec::new();
     for (key, child) in plan.0.into_inner() {
-        let streams = match child {
-            Child::Instant(expr) => {
-                metadata.samples(next.do_req(ctx, &req.with_expr(expr)?)?, true)?
-            }
-            Child::Range {
-                expr,
-                range,
-                step,
-                offset,
-            } => {
-                let Some((mut start, end)) =
-                    child_grid(parent.time, range.into(), step.into(), offset.into())
-                else {
-                    entries.push((key, Vec::new()));
-                    continue;
-                };
-                let mut streams = Vec::new();
-                loop {
-                    let chunk_end = start
-                        .saturating_add(MAX_RESOLUTION_POINTS.saturating_mul(step))
-                        .min(end);
-                    let range_req = PrometheusRangeQueryRequest::new(
-                        parent
-                            .path
-                            .replacen(INSTANT_QUERY_PATH_SUFFIX, QUERY_RANGE_PATH_SUFFIX, 1),
-                        parent.headers.clone(),
-                        start,
-                        chunk_end,
-                        step,
-                        parent.lookback_delta,
-                        Some(expr.clone()),
-                        parent.options.clone(),
-                        parent.hints.clone(),
-                        parent.stats.clone(),
-                        parent.explain.clone(),
-                    );
-                    let samples =
-                        metadata.samples(range_next.do_req(ctx, &range_req.into())?, false)?;
-                    if chunk_end == end && streams.is_empty() {
-                        break samples;
-                    }
-                    streams.extend(samples);
-                    if chunk_end == end {
-                        break super::codec_json::merge_series_by_labels(streams);
-                    }
-                    start = chunk_end;
-                }
-            }
-        };
-        entries.push((key, streams));
+        let result = run_child(ctx, req, parent, child, next, range_next, &mut metadata);
+        if let (Err(err), Some(_)) = (&result, ctx.cancel_cause()) {
+            return Err(err.clone());
+        }
+        results.push((key, result));
     }
-    let Response::Prometheus(mut result) = evaluate_materialized(req, entries, engine)? else {
+    let Response::Prometheus(mut result) = evaluate_embedded_results(req, None, results, engine)?
+    else {
         return Err(MiddlewareError::internal("expected a Prometheus response"));
     };
     result.headers = metadata.headers.get_headers();
@@ -309,4 +265,61 @@ fn execute(
     result.warnings = remove_duplicates(&mut result.warnings);
     result.infos = remove_duplicates(&mut result.infos);
     Ok(Response::Prometheus(result))
+}
+
+fn run_child(
+    ctx: &Context,
+    req: &MetricsQueryRequest,
+    parent: &PrometheusInstantQueryRequest,
+    child: Child,
+    next: &dyn MetricsQueryHandler,
+    range_next: &dyn MetricsQueryHandler,
+    metadata: &mut Metadata,
+) -> Result<Vec<SampleStream>, MiddlewareError> {
+    match child {
+        Child::Instant(expr) => metadata.samples(next.do_req(ctx, &req.with_expr(expr)?)?, true),
+        Child::Range {
+            expr,
+            range,
+            step,
+            offset,
+        } => {
+            let Some((mut start, end)) =
+                child_grid(parent.time, range.into(), step.into(), offset.into())
+            else {
+                return Ok(Vec::new());
+            };
+            let mut streams = Vec::new();
+            loop {
+                let chunk_end = start
+                    .saturating_add(MAX_RESOLUTION_POINTS.saturating_mul(step))
+                    .min(end);
+                let range_req = PrometheusRangeQueryRequest::new(
+                    parent
+                        .path
+                        .replacen(INSTANT_QUERY_PATH_SUFFIX, QUERY_RANGE_PATH_SUFFIX, 1),
+                    parent.headers.clone(),
+                    start,
+                    chunk_end,
+                    step,
+                    parent.lookback_delta,
+                    Some(expr.clone()),
+                    parent.options.clone(),
+                    parent.hints.clone(),
+                    parent.stats.clone(),
+                    parent.explain.clone(),
+                );
+                let samples =
+                    metadata.samples(range_next.do_req(ctx, &range_req.into())?, false)?;
+                if chunk_end == end && streams.is_empty() {
+                    break Ok(samples);
+                }
+                streams.extend(samples);
+                if chunk_end == end {
+                    break Ok(super::codec_json::merge_series_by_labels(streams));
+                }
+                start = chunk_end;
+            }
+        }
+    }
 }
