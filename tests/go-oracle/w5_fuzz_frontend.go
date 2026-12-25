@@ -236,6 +236,8 @@ func cmdFrontendQueryExact(input []byte) (*w5FrontendResponse, error) {
 		opts := streamingpromql.NewTestEngineOpts()
 		// Like createQueryFrontendPromQLEngineOptions in pkg/mimir/modules.go.
 		opts.EagerLoadSelectors = true
+		// See cmdPromQueryExact.
+		opts.Pedantic = false
 		mimirEngine, err := w4MimirEngineWithOpts(opts, false)
 		if err != nil {
 			return nil, err
