@@ -2,6 +2,7 @@
 //! github.com/prometheus/prometheus/util/jsonutil/marshal.go and
 //! github.com/prometheus/prometheus/promql/value.go (JSON wire encoding of query results).
 
+use mimir_common::go_float;
 use mimir_storage::series::Labels;
 use mimir_tsdb::chunkenc::FloatHistogram;
 
@@ -85,7 +86,7 @@ pub(crate) fn format_float_f(f: f64) -> String {
     if let Some(special) = special_float(f) {
         return special.to_string();
     }
-    format!("{f}")
+    go_float::shortest(f)
 }
 
 /// Go `strconv.FormatFloat(f, 'e', -1, 64)`.
@@ -93,7 +94,7 @@ pub(crate) fn format_float_e(f: f64) -> String {
     if let Some(special) = special_float(f) {
         return special.to_string();
     }
-    let s = format!("{f:e}");
+    let s = go_float::shortest_exp(f);
     let (mantissa, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
     let (sign, digits) = match exp.strip_prefix('-') {
         Some(rest) => ('-', rest),
@@ -116,48 +117,6 @@ fn special_float(f: f64) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-struct StackBuf {
-    buf: [u8; 64],
-    len: usize,
-}
-
-impl std::fmt::Write for StackBuf {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let end = self.len + s.len();
-        if end > self.buf.len() {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..end].copy_from_slice(s.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
-fn write_float_e(out: &mut String, f: f64) {
-    use std::fmt::Write;
-    let mut sb = StackBuf {
-        buf: [0; 64],
-        len: 0,
-    };
-    if write!(sb, "{f:e}").is_err() {
-        out.push_str(&format_float_e(f));
-        return;
-    }
-    let s = std::str::from_utf8(&sb.buf[..sb.len]).unwrap_or("0e0");
-    let (mantissa, exp) = s.split_once('e').unwrap_or((s, "0"));
-    let (sign, digits) = match exp.strip_prefix('-') {
-        Some(rest) => ('-', rest),
-        None => ('+', exp),
-    };
-    out.push_str(mantissa);
-    out.push('e');
-    out.push(sign);
-    if digits.len() < 2 {
-        out.push('0');
-    }
-    out.push_str(digits);
 }
 
 fn push_u64(out: &mut String, mut n: u64) {
@@ -185,14 +144,16 @@ pub(crate) fn write_marshal_float(out: &mut String, f: f64) {
     } else {
         let abs = f.abs();
         if abs < 1e-6 || abs >= 1e21 {
-            write_float_e(out, f);
+            out.push_str(&format_float_e(f));
         } else if f.fract() == 0.0 && abs < 9_007_199_254_740_992.0 {
             if f < 0.0 {
                 out.push('-');
             }
             push_u64(out, abs as u64);
         } else {
+            let start = out.len();
             let _ = write!(out, "{f}");
+            go_float::round_tie_to_even(out, start, f);
         }
     }
     out.push('"');

@@ -5038,6 +5038,57 @@ fn fuzz_frontend_sharded_split_cached_equals_unsharded_seed_b() {
     fe_run("fe_b", 0xFE02, 60);
 }
 #[test]
+fn fuzz_frontend_float_text_vs_go() {
+    oracle_bin_ready();
+    let mut rng = Rng::new(0xF10A8);
+    // Few significant bits: many of these lie exactly between two shortest decimals.
+    let values: Vec<f64> = (0..20_000)
+        .map(|i| {
+            let bits = match i % 3 {
+                0 => rng.next_u64() >> 11,
+                1 => rng.next_u64() >> rng.range(40, 63),
+                _ => 1,
+            };
+            bits as f64 * 2f64.powi(rng.range(-90, 40) as i32)
+        })
+        .collect();
+    for values in values.chunks(1000) {
+        let mut s = GenSeries::new(&[("__name__", "m")]);
+        s.floats = (0..)
+            .zip(values)
+            .map(|(i, v)| (i * 1000, v.to_bits()))
+            .collect();
+        let series = Arc::new(vec![s]);
+        let request = fe_request(
+            &FeCase {
+                expr: "m".into(),
+                range: Some((0, 999_000, 1000)),
+                instant_t: 0,
+                no_store: true,
+                exact: true,
+            },
+            None,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (rt, _) = fe_tripperware(false, series.clone(), calls, None);
+        let rust = fe_normalise(&fe_do(&rt, &request));
+        let go = fe_go_outcomes(&series, &[fe_oracle_request(&request)], false).remove(0);
+        let points = |r: &Json| r["body"]["data"]["result"][0]["values"].clone();
+        let (rust_points, go_points) = (points(&rust), points(&go));
+        assert_eq!(Some(1000), go_points.as_array().map(Vec::len), "{go}");
+        let differs: Vec<_> = rust_points
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(go_points.as_array().unwrap())
+            .filter(|(rust, go)| rust != go)
+            .collect();
+        assert!(differs.is_empty(), "rust, go: {differs:?}");
+        assert_eq!(rust, go);
+    }
+}
+
+#[test]
 fn fuzz_frontend_exploratory_sweep() {
     let n: u64 = std::env::var("W5_FE_SWEEP")
         .ok()

@@ -1453,6 +1453,11 @@ fn float_strings_follow_go_formatting() {
     json::write_marshal_float(&mut out, 0.00001);
     json::write_marshal_float(&mut out, f64::NEG_INFINITY);
     assert_eq!(out, "\"1.2e-07\"\"1e+21\"\"0.00001\"\"-Inf\"");
+    // Floats exactly between two shortest decimals.
+    out.clear();
+    json::write_marshal_float(&mut out, 2f64.powi(-25));
+    json::write_marshal_float(&mut out, 101_390_447_851_464.0 + 0.125);
+    assert_eq!(out, "\"2.9802322387695312e-08\"\"101390447851464.12\"");
     let mut ts = String::new();
     json::write_timestamp(&mut ts, -1_500);
     assert_eq!(ts, "-1.500");
