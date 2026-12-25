@@ -3,7 +3,7 @@
 //! Query construction, preprocessing, range/instant execution, selector and
 //! subquery evaluation, binary operations, aggregations, and result assembly.
 
-use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1956,7 +1956,12 @@ impl Evaluator {
                     self.smooth_series(vs)
                 } else {
                     Ok((
-                        Value::Matrix(self.eval_series(vs, None)?),
+                        Value::Matrix(self.eval_series(
+                            &self.selector_storage(vs),
+                            vs.offset_ns / 1_000_000,
+                            false,
+                            None,
+                        )?),
                         Annotations::new(),
                     ))
                 }
@@ -3959,318 +3964,132 @@ impl Evaluator {
         let (at_timestamp, offset_ms) = info_select_reference(&c.args.0[0]);
         let (value, warnings) = self.eval(&mut c.args.0[0])?;
         let matrix = into_matrix(value)?;
-        if matrix.is_empty() {
-            return Ok((Value::Matrix(matrix), warnings));
-        }
-        let data_labels_filter: Vec<LabelMatcher> = match c.args.0.get(1) {
+        let label_matchers = match c.args.0.get(1) {
             Some(Expr::VectorSelector(vs)) => vs.label_matchers.clone(),
-            Some(Expr::Paren(p)) => match p.expr.as_ref() {
-                Expr::VectorSelector(vs) => vs.label_matchers.clone(),
-                _ => Vec::new(),
-            },
             _ => Vec::new(),
         };
-        let mut name_matchers = Vec::new();
-        let mut data_matchers = Vec::new();
-        for matcher in &data_labels_filter {
-            if matcher.name == METRIC_NAME {
-                name_matchers.push(matcher.clone());
-            } else {
-                data_matchers.push(matcher.clone());
-            }
-        }
+        let (name_matchers, data_matchers): (Vec<_>, Vec<_>) = label_matchers
+            .into_iter()
+            .partition(|m| m.name == METRIC_NAME);
         let effective_name_matchers = info_effective_name_matchers(&name_matchers)?;
 
-        let mut ignore = HashSet::new();
-        for series in &matrix {
-            let name = get_metric_name(&series.metric);
-            if effective_name_matchers.iter().all(|m| m.matches(&name)) {
-                ignore.insert(series.metric.hash());
-            }
-        }
+        // Don't try to enrich info series.
+        let ignore: HashSet<u64> = matrix
+            .iter()
+            .filter(|s| {
+                let name = get_metric_name(&s.metric);
+                effective_name_matchers.iter().all(|m| m.matches(&name))
+            })
+            .map(|s| s.metric.hash())
+            .collect();
 
-        let mut fetched: Vec<Series> = Vec::new();
-        if !ignore.is_empty() || !matrix.is_empty() {
-            for identifying in info_identifying_matchers(&matrix, &ignore)? {
-                let mut matchers = identifying;
-                matchers.extend(data_matchers.iter().cloned());
-                matchers.extend(effective_name_matchers.iter().cloned());
-                let mut set = self
-                    .querier
-                    .as_ref()
-                    .ok_or_else(|| EngineError::Storage("no querier".to_string()))?
-                    .select_with_hints(
-                        false,
-                        &super::storage::SelectHints {
-                            start: info_select_hints_start(
-                                self.start_timestamp,
-                                self.lookback_delta_ms,
-                                at_timestamp,
-                                offset_ms,
-                            ),
-                            end: info_select_hints_end(
-                                self.end_timestamp,
-                                self.lookback_delta_ms,
-                                at_timestamp,
-                                offset_ms,
-                            ),
-                            step: self.interval,
-                            func: "info".to_string(),
-                            ..Default::default()
-                        },
-                        &matchers,
-                    );
-                if let Some(err) = set.err() {
-                    if let Ok(mut slot) = self.last_error_source.lock() {
-                        *slot = set.err_source();
-                    }
-                    return Err(EngineError::Storage(err));
-                }
-                while let Some(series) = set.next_arc() {
-                    let labels = series.labels().clone();
-                    let samples = read_all_samples(series.iterator()).map_err(|(err, src)| {
-                        if let Ok(mut slot) = self.last_error_source.lock() {
-                            *slot = src;
-                        }
-                        err
-                    })?;
-                    if samples.is_empty() {
-                        continue;
-                    }
-                    let mut floats = Vec::new();
-                    let mut histograms = Vec::new();
-                    for sample in samples {
-                        match sample.kind() {
-                            super::storage::SampleValueKind::Float => {
-                                floats.push(FPoint {
-                                    t: sample.t,
-                                    f: sample.f,
-                                });
-                            }
-                            _ => {
-                                return Err(EngineError::InvalidQuery(format!(
-                                    "info sample should be float: {labels}"
-                                )));
-                            }
-                        }
-                    }
-                    let _ = &mut histograms;
-                    fetched.push(Series {
-                        metric: labels,
-                        floats,
-                        histograms,
-                        drop_name: false,
-                    });
-                }
-                if let Some(err) = set.err() {
-                    if let Ok(mut slot) = self.last_error_source.lock() {
-                        *slot = set.err_source();
-                    }
-                    return Err(EngineError::Storage(err));
-                }
-            }
+        let mut info_series: Vec<Arc<dyn StorageSeriesTrait>> = Vec::new();
+        for mut matchers in info_identifying_matchers(&matrix, &ignore)? {
+            matchers.extend(data_matchers.iter().cloned());
+            matchers.extend(effective_name_matchers.iter().cloned());
+            self.select_info_series(at_timestamp, offset_ms, &matchers, &mut info_series)?;
         }
+        let info_matrix = self.eval_series(&info_series, offset_ms, true, at_timestamp)?;
+        let out = self.combine_with_info_series(&matrix, &info_matrix, &ignore, &data_matchers)?;
+        Ok((Value::Matrix(out), warnings))
+    }
 
-        let mut info_by_step: Vec<Vec<Sample>> = Vec::new();
+    fn select_info_series(
+        &self,
+        at_timestamp: Option<i64>,
+        offset_ms: i64,
+        matchers: &[LabelMatcher],
+        out: &mut Vec<Arc<dyn StorageSeriesTrait>>,
+    ) -> Result<(), EngineError> {
+        let set_error_source = |src| {
+            if let Ok(mut slot) = self.last_error_source.lock() {
+                *slot = src;
+            }
+        };
+        let mut set = self
+            .querier
+            .as_ref()
+            .ok_or_else(|| EngineError::Storage("no querier".to_string()))?
+            .select_with_hints(
+                false,
+                &super::storage::SelectHints {
+                    start: info_select_hints_start(
+                        self.start_timestamp,
+                        self.lookback_delta_ms,
+                        at_timestamp,
+                        offset_ms,
+                    ),
+                    end: info_select_hints_end(
+                        self.end_timestamp,
+                        self.lookback_delta_ms,
+                        at_timestamp,
+                        offset_ms,
+                    ),
+                    step: self.interval,
+                    func: "info".to_string(),
+                    ..Default::default()
+                },
+                matchers,
+            );
+        while let Some(series) = set.next_arc() {
+            let samples = read_all_samples(series.iterator()).map_err(|(err, src)| {
+                set_error_source(src);
+                err
+            })?;
+            out.push(Arc::new(StorageSeries::new(
+                series.labels().clone(),
+                samples,
+            )));
+        }
+        if let Some(err) = set.err() {
+            set_error_source(set.err_source());
+            return Err(EngineError::Storage(err));
+        }
+        Ok(())
+    }
+
+    fn combine_with_info_series(
+        &mut self,
+        matrix: &Matrix,
+        info_matrix: &Matrix,
+        ignore: &HashSet<u64>,
+        data_matchers: &[LabelMatcher],
+    ) -> Result<Matrix, EngineError> {
+        let info_names: BTreeSet<String> = info_matrix
+            .iter()
+            .map(|s| get_metric_name(&s.metric))
+            .collect();
+        let original_num_samples = self.current_samples;
+        let mut temp_num_samples = self.current_samples;
+        let base_samples = value_to_samples(Value::Matrix(matrix.clone()));
+        let info_samples = value_to_samples(Value::Matrix(info_matrix.clone()));
+        let mut out = SeriesAndTimestamps::default();
         let mut ts = self.start_timestamp;
         while ts <= self.end_timestamp {
-            let lookup_ts = at_timestamp.unwrap_or(ts) - offset_ms;
-            let mut vector = Vec::new();
-            for series in &fetched {
-                let mut found: Option<&FPoint> = None;
-                for point in &series.floats {
-                    if point.t > lookup_ts {
-                        break;
-                    }
-                    found = Some(point);
-                }
-                if let Some(point) = found {
-                    if is_stale_nan(point.f) {
-                        continue;
-                    }
-                    if point.t > lookup_ts - self.lookback_delta_ms {
-                        vector.push(Sample {
-                            metric: series.metric.clone(),
-                            t: point.t,
-                            f: point.t as f64,
-                            h: None,
-                            drop_name: false,
-                        });
-                    }
-                }
+            self.check_context()?;
+            self.current_samples = temp_num_samples;
+            let base = self.gather_accounted(&base_samples, ts)?;
+            let info = self.gather_accounted(&info_samples, ts)?;
+            let result = combine_with_info_vector(base, info, ignore, &info_names, data_matchers)?;
+            self.account_result_samples(total_samples(&result), &mut temp_num_samples)?;
+            for sample in result {
+                out.append(ts, sample)?;
             }
-            info_by_step.push(vector);
             ts += self.interval.max(1);
         }
-
-        let mut base_by_step = Vec::new();
-        let mut ts = self.start_timestamp;
-        while ts <= self.end_timestamp {
-            let mut vector = Vec::new();
-            for series in &matrix {
-                for point in &series.floats {
-                    if point.t == ts {
-                        vector.push(Sample {
-                            metric: series.metric.clone(),
-                            t: ts,
-                            f: point.f,
-                            h: None,
-                            drop_name: series.drop_name,
-                        });
-                    }
-                }
-                for point in &series.histograms {
-                    if point.t == ts {
-                        vector.push(Sample::histogram(
-                            series.metric.clone(),
-                            ts,
-                            point.h.clone(),
-                        ));
-                        if let Some(last) = vector.last_mut() {
-                            last.drop_name = series.drop_name;
-                        }
-                    }
-                }
-            }
-            base_by_step.push(vector);
-            ts += self.interval.max(1);
-        }
-
-        let mut out_matrix: Matrix = Vec::new();
-        for (step, base_vector) in base_by_step.iter().enumerate() {
-            let info_vector = &info_by_step[step];
-            let mut info_sigs: HashMap<Vec<u8>, Sample> = HashMap::new();
-            for sample in info_vector {
-                let name = get_metric_name(&sample.metric);
-                let sig = info_ident_signature(&sample.metric, &name);
-                match info_sigs.get(&sig) {
-                    Some(existing) if (existing.f as i64) > (sample.f as i64) => {}
-                    Some(existing) if (existing.f as i64) < (sample.f as i64) => {
-                        info_sigs.insert(sig, sample.clone());
-                    }
-                    Some(_) => {
-                        return Err(EngineError::InvalidQuery(format!(
-                            "found duplicate series for info metric: existing {} @ {}, new {} @ {}",
-                            sample.metric, sample.f, sample.metric, sample.f
-                        )));
-                    }
-                    None => {
-                        info_sigs.insert(sig, sample.clone());
-                    }
-                }
-            }
-            for base in base_vector {
-                if ignore.contains(&base.metric.hash()) {
-                    out_matrix.push(Series {
-                        metric: base.metric.clone(),
-                        floats: if base.h.is_none() {
-                            vec![FPoint {
-                                t: base.t,
-                                f: base.f,
-                            }]
-                        } else {
-                            Vec::new()
-                        },
-                        histograms: base
-                            .h
-                            .clone()
-                            .map(|h| vec![HPoint { t: base.t, h }])
-                            .unwrap_or_default(),
-                        drop_name: base.drop_name,
-                    });
-                    continue;
-                }
-                let mut builder = LabelsBuilder::new(base.metric.clone());
-                let mut matched = false;
-                let mut extra_labels: Vec<(String, String)> = Vec::new();
-                let mut seen_names = HashSet::new();
-                for info in info_vector.iter() {
-                    let info_name = get_metric_name(&info.metric);
-                    if !seen_names.insert(info_name.clone()) {
-                        continue;
-                    }
-                    let sig = info_ident_signature(&base.metric, &info_name);
-                    let Some(info) = info_sigs.get(&sig) else {
-                        continue;
-                    };
-                    matched = true;
-                    for (name, value) in info.metric.iter() {
-                        if name == METRIC_NAME
-                            || name == "instance"
-                            || name == "job"
-                            || name == "__type__"
-                            || name == "__unit__"
-                        {
-                            continue;
-                        }
-                        if !data_matchers.is_empty()
-                            && !data_matchers.iter().any(|m| m.name == name)
-                        {
-                            continue;
-                        }
-                        if let Some(base_value) = base.metric.iter().find(|(n, _)| *n == name) {
-                            if name == "data" {
-                                continue;
-                            }
-                            if !base_value.1.is_empty() && base_value.1 != value {
-                                return Err(EngineError::InvalidQuery(format!(
-                                    "conflicting label: {name}"
-                                )));
-                            }
-                            continue;
-                        }
-                        if let Some(existing) = extra_labels.iter().find(|(n, _)| n == name) {
-                            if existing.1 != value {
-                                return Err(EngineError::InvalidQuery(format!(
-                                    "conflicting label: {name}"
-                                )));
-                            }
-                            continue;
-                        }
-                        extra_labels.push((name.to_string(), value.to_string()));
-                    }
-                }
-                for (name, value) in &extra_labels {
-                    builder.set(name, value);
-                }
-                if !matched {
-                    let all_match_empty = data_matchers.iter().all(|m| m.matches(""));
-                    if !all_match_empty {
-                        continue;
-                    }
-                }
-                let metric = builder.labels();
-                let mut out = Series::new(metric);
-                out.drop_name = base.drop_name;
-                if let Some(h) = &base.h {
-                    out.histograms.push(HPoint {
-                        t: base.t,
-                        h: h.clone(),
-                    });
-                } else {
-                    out.floats.push(FPoint {
-                        t: base.t,
-                        f: base.f,
-                    });
-                }
-                out_matrix.push(out);
-            }
-        }
-        if !self.enable_delayed_name_removal {
-            out_matrix = merge_series_with_same_labelset(out_matrix)?;
-        }
-        Ok((Value::Matrix(out_matrix), warnings))
+        self.finish_range_eval(original_num_samples, &out.matrix);
+        Ok(out.matrix)
     }
 
     fn eval_series(
         &mut self,
-        vs: &mut VectorSelector,
+        series_list: &[Arc<dyn StorageSeriesTrait>],
+        offset_ms: i64,
+        record_orig_t: bool,
         at_timestamp: Option<i64>,
     ) -> Result<Matrix, EngineError> {
-        let series_list = self.selector_storage(vs);
         let mut mat = Vec::new();
-        let offset_ms = vs.offset_ns / 1_000_000;
-        for s in &series_list {
+        for s in series_list {
             let mut lookback_it =
                 super::storage::LookbackChunkIterator::new(s.iterator(), self.lookback_delta_ms);
             let mut ss = Series::new(s.labels().clone());
@@ -4287,6 +4106,12 @@ impl Evaluator {
                 )?;
                 if ok {
                     if let Some(h) = h {
+                        if record_orig_t {
+                            return Err(EngineError::InvalidQuery(format!(
+                                "this should be an info metric, with float samples: {}",
+                                ss.metric
+                            )));
+                        }
                         let point = HPoint { t: ts, h };
                         let size = point.size() as i64;
                         self.stats.add_samples_at_step(step, size);
@@ -4294,7 +4119,7 @@ impl Evaluator {
                         self.consume_samples(size)?;
                         ss.histograms.push(point);
                     } else {
-                        let value = if false { orig_t as f64 } else { f };
+                        let value = if record_orig_t { orig_t as f64 } else { f };
                         self.stats.add_samples_at_step(step, 1);
                         self.stats.add_samples_read_at_step(step, 1);
                         self.consume_samples(1)?;
@@ -4973,6 +4798,81 @@ impl SeriesAndTimestamps {
         }
         Ok(())
     }
+}
+
+/// Combines the base and info samples of one step. The value of an info sample is its original
+/// timestamp.
+fn combine_with_info_vector(
+    base: Vector,
+    info: Vector,
+    ignore: &HashSet<u64>,
+    info_names: &BTreeSet<String>,
+    data_matchers: &[LabelMatcher],
+) -> Result<Vector, EngineError> {
+    let mut out = Vec::new();
+    if base.is_empty() {
+        return Ok(out);
+    }
+    let mut by_signature: HashMap<Vec<u8>, Sample> = HashMap::new();
+    for sample in info {
+        let sig = info_ident_signature(&sample.metric, &get_metric_name(&sample.metric));
+        match by_signature.entry(sig) {
+            Entry::Occupied(mut entry) => {
+                let (existing_t, t) = (entry.get().f as i64, sample.f as i64);
+                if existing_t == t {
+                    return Err(EngineError::InvalidQuery(format!(
+                        "found duplicate series for info metric: existing {} @ {existing_t}, new {} @ {t}",
+                        entry.get().metric, sample.metric
+                    )));
+                }
+                if existing_t < t {
+                    entry.insert(sample);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(sample);
+            }
+        }
+    }
+    for mut sample in base {
+        if ignore.contains(&sample.metric.hash()) {
+            out.push(sample);
+            continue;
+        }
+        let mut info_labels: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut matched = false;
+        for name in info_names {
+            let Some(info) = by_signature.get(&info_ident_signature(&sample.metric, name)) else {
+                continue;
+            };
+            matched = true;
+            for (name, value) in info.metric.iter() {
+                if matches!(name, METRIC_NAME | "__type__" | "__unit__")
+                    || (!data_matchers.is_empty() && !data_matchers.iter().any(|m| m.name == name))
+                {
+                    continue;
+                }
+                if info_labels.get(name).is_some_and(|v| *v != value) {
+                    return Err(EngineError::InvalidQuery(format!(
+                        "conflicting label: {name}"
+                    )));
+                }
+                if !sample.metric.has(name) {
+                    info_labels.insert(name, value);
+                }
+            }
+        }
+        if !matched && !data_matchers.iter().all(|m| m.matches("")) {
+            continue;
+        }
+        let mut builder = LabelsBuilder::new(sample.metric.clone());
+        for (name, value) in info_labels {
+            builder.set(name, value);
+        }
+        sample.metric = builder.labels();
+        out.push(sample);
+    }
+    Ok(out)
 }
 
 fn scalar_binop(op: ItemType, lhs: f64, rhs: f64) -> Result<f64, EngineError> {
