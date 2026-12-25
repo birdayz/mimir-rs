@@ -16,6 +16,8 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+
+	"github.com/grafana/mimir/pkg/streamingpromql"
 )
 
 type w5FloatIn struct {
@@ -205,18 +207,38 @@ func cmdPromQueryExact(input []byte) (*w5Response, error) {
 		switch req.Engine {
 		case "prometheus":
 			res, base = w5Exec(w4PrometheusEngine(q.DelayedNameRemoval), queryable, q)
-		case "mimir":
-			engine, err := w4MimirEngine(q.DelayedNameRemoval)
+		case "mimir", "mimir-flag-defaults":
+			opts := streamingpromql.NewTestEngineOpts()
+			// Pedantic mode is test-only: it panics when Go itself leaks memory accounting, which
+			// would take every other query of the batch down with it.
+			opts.Pedantic = false
+			if req.Engine == "mimir-flag-defaults" {
+				// Defaults of EngineOpts.RegisterFlags.
+				opts.EnableNarrowBinarySelectors = false
+				opts.EnablePropagateMatchers = false
+			}
+			engine, err := w4MimirEngineWithOpts(opts, q.DelayedNameRemoval)
 			if err != nil {
 				return nil, err
 			}
-			res, base = w5Exec(engine, queryable, q)
+			res, base = w5ExecRecovering(engine, queryable, q)
 		default:
 			return nil, fmt.Errorf("unknown engine %q", req.Engine)
 		}
 		out.Results = append(out.Results, w5Convert(base, res))
 	}
 	return out, nil
+}
+
+// w5ExecRecovering reports a panic as an error: MQE lets panics during evaluation through
+// (handleEvaluationPanic), unlike Prometheus' engine.
+func w5ExecRecovering(engine promql.QueryEngine, q storage.Queryable, query w4PromQuery) (res *promql.Result, out w4PromQueryResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			res, out = nil, w4PromQueryResult{Type: "error", Error: fmt.Sprintf("panic: %v", r)}
+		}
+	}()
+	return w5Exec(engine, q, query)
 }
 
 func w5Exec(engine promql.QueryEngine, q storage.Queryable, query w4PromQuery) (*promql.Result, w4PromQueryResult) {

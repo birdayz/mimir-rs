@@ -201,8 +201,8 @@ impl Operator for VectorScalarBinaryOperation {
         let (scalar_stats, scalar_annotations) = self.scalar.finalize()?;
         stats.add(&scalar_stats)?;
         annotations.merge(&scalar_annotations);
-        annotations.merge(&self.annotations);
-        Ok((stats, annotations))
+        self.annotations.merge(&annotations);
+        Ok((stats, self.annotations.clone()))
     }
 }
 

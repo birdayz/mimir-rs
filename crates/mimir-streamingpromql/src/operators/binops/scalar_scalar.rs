@@ -84,8 +84,8 @@ impl Operator for ScalarScalarBinaryOperation {
         let (right_stats, right_annotations) = self.right.finalize()?;
         stats.add(&right_stats)?;
         annotations.merge(&right_annotations);
-        annotations.merge(&self.annotations);
-        Ok((stats, annotations))
+        self.annotations.merge(&annotations);
+        Ok((stats, self.annotations.clone()))
     }
 }
 

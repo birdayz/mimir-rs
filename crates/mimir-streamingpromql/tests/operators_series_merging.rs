@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use mimir_proto::client::streaming::MemoryConsumptionTracker;
-use mimir_streamingpromql::operators::series_merging::merge_series as merge;
-use mimir_streamingpromql::types::{FPoint, HPoint, InstantVectorSeriesData};
+use mimir_proto::client::streaming::{MemoryConsumptionSource, MemoryConsumptionTracker};
+use mimir_streamingpromql::operators::series_merging::{merge_series, MergeConflict};
+use mimir_streamingpromql::types::pool::{F_POINT_SIZE, H_POINT_SIZE};
+use mimir_streamingpromql::types::{Error, FPoint, HPoint, InstantVectorSeriesData};
 use mimir_tsdb::chunkenc::FloatHistogram;
 
 fn tracker() -> Arc<MemoryConsumptionTracker> {
@@ -35,6 +36,42 @@ fn histograms(points: &[(i64, f64)]) -> InstantVectorSeriesData {
             })
             .collect(),
     }
+}
+
+fn account(data: &[InstantVectorSeriesData], tracker: &MemoryConsumptionTracker) {
+    for series in data {
+        for (bytes, source) in [
+            (
+                series.floats.capacity() as u64 * F_POINT_SIZE,
+                MemoryConsumptionSource::FPointSlices,
+            ),
+            (
+                series.histograms.capacity() as u64 * H_POINT_SIZE,
+                MemoryConsumptionSource::HPointSlices,
+            ),
+        ] {
+            tracker
+                .increase_memory_consumption_by_source(bytes, source)
+                .expect("no limit");
+        }
+    }
+}
+
+fn merge(
+    input: Vec<InstantVectorSeriesData>,
+    indices: Vec<usize>,
+    tracker: &MemoryConsumptionTracker,
+) -> Result<(InstantVectorSeriesData, Option<MergeConflict>), Error> {
+    account(&input, tracker);
+    let result = merge_series(input, indices, tracker)?;
+    let output_bytes = result.0.floats.capacity() as u64 * F_POINT_SIZE
+        + result.0.histograms.capacity() as u64 * H_POINT_SIZE;
+    assert_eq!(
+        output_bytes,
+        tracker.current_estimated_memory_consumption_bytes(),
+        "every input slice must be returned"
+    );
+    Ok(result)
 }
 
 fn assert_merge(

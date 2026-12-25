@@ -332,7 +332,7 @@ struct QueryObserver {
 impl QueryObserver {
     fn value(&mut self) -> Value {
         if !self.matrix.is_empty() {
-            self.matrix.sort_by(|a, b| a.metric.cmp(&b.metric));
+            mimir_common::gosort::sort_by(&mut self.matrix, |a, b| a.metric < b.metric);
             return Value::Matrix(std::mem::take(&mut self.matrix));
         }
         if !self.vector.is_empty() {
@@ -602,50 +602,42 @@ fn merge_matrix_series_with_same_labelset(
     matrix: &mut Vec<Series>,
     tracker: &MemoryConsumptionTracker,
 ) -> Result<(), Error> {
+    mimir_common::gosort::sort_by(matrix, |a, b| a.metric < b.metric);
     if matrix
         .windows(2)
         .all(|window| window[0].metric != window[1].metric)
     {
         return Ok(());
     }
-    matrix.sort_by(|a, b| a.metric.cmp(&b.metric));
     let mut merged: Vec<Series> = Vec::with_capacity(matrix.len());
-    for mut series in matrix.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if last.metric == series.metric {
-                last.floats.append(&mut series.floats);
-                last.histograms.append(&mut series.histograms);
-                last.floats.sort_by_key(|point| point.t);
-                last.histograms.sort_by_key(|point| point.t);
-                if last.floats.windows(2).any(|w| w[0].t == w[1].t)
-                    || last.histograms.windows(2).any(|w| w[0].t == w[1].t)
-                {
-                    return Err(Error::Message(
-                        "vector cannot contain metrics with the same labelset".into(),
-                    ));
-                }
-                let mut fi = 0;
-                let mut hi = 0;
-                while fi < last.floats.len() && hi < last.histograms.len() {
-                    if last.floats[fi].t == last.histograms[hi].t {
-                        return Err(Error::Message(
-                            "vector cannot contain metrics with the same labelset".into(),
-                        ));
-                    }
-                    if last.floats[fi].t < last.histograms[hi].t {
-                        fi += 1;
-                    } else {
-                        hi += 1;
-                    }
-                }
-                tracker.decrease_memory_consumption_for_labels(&labels_to_prom(&series.metric));
-                continue;
-            }
+    let mut remaining = matrix.drain(..).peekable();
+    while let Some(mut series) = remaining.next() {
+        let mut data = vec![take_series_data(&mut series)];
+        while let Some(mut duplicate) = remaining.next_if(|next| next.metric == series.metric) {
+            tracker.decrease_memory_consumption_for_labels(&labels_to_prom(&duplicate.metric));
+            data.push(take_series_data(&mut duplicate));
         }
+        let indices = (0..data.len()).collect();
+        let (data, conflict) = crate::operators::merge_series(data, indices, tracker)?;
+        if conflict.is_some() {
+            return Err(Error::Message(
+                "vector cannot contain metrics with the same labelset".into(),
+            ));
+        }
+        series.floats = data.floats;
+        series.histograms = data.histograms;
         merged.push(series);
     }
+    drop(remaining);
     *matrix = merged;
     Ok(())
+}
+
+fn take_series_data(series: &mut Series) -> InstantVectorSeriesData {
+    InstantVectorSeriesData {
+        floats: std::mem::take(&mut series.floats),
+        histograms: std::mem::take(&mut series.histograms),
+    }
 }
 
 pub fn result_to_vector(result: &QueryResult) -> Option<&[Sample]> {

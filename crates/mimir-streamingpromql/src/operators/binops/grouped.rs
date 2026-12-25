@@ -13,7 +13,7 @@ use super::binary_operation::{
     build_matchers, format_conflict_error, vector_matching_group_key_func, FillLeftOptions, Hints,
     VectorVectorEvaluator,
 };
-use super::merge_series::{merge_series, MergeConflict};
+use crate::operators::series_merging::{merge_series, MergeConflict};
 use crate::types::annotations::{Annotations, Error};
 use crate::types::data::{InstantVectorSeriesData, QueryTimeRange, SeriesMetadata};
 use crate::types::operator::{InstantVectorOperator, Operator, PrepareParams, SeriesOperator};
@@ -296,18 +296,20 @@ impl GroupedVectorVectorBinaryOperation {
                 continue;
             };
             many_used[idx] = true;
+            last_many_used = idx as isize;
             let many_group_key = many_key(&metadata.labels);
-            let many_idx = *many_side_map.entry(many_group_key).or_insert_with(|| {
-                self.many_sides.push(ManySide {
-                    series_indices: Some(vec![idx]),
-                    ..ManySide::default()
-                });
-                self.many_sides.len() - 1
-            });
-            if let Some(indices) = self.many_sides[many_idx].series_indices.as_mut() {
-                indices.push(idx);
-                last_many_used = idx as isize;
+            if let Some(many_idx) = many_side_map.get(&many_group_key).copied() {
+                if let Some(indices) = self.many_sides[many_idx].series_indices.as_mut() {
+                    indices.push(idx);
+                }
+                continue;
             }
+            let many_idx = self.many_sides.len();
+            self.many_sides.push(ManySide {
+                series_indices: Some(vec![idx]),
+                ..ManySide::default()
+            });
+            many_side_map.insert(many_group_key, many_idx);
 
             for one_idx in one_group.values().copied() {
                 let one_first = self.one_sides[one_idx]
@@ -662,7 +664,9 @@ impl GroupedVectorVectorBinaryOperation {
         };
         format_conflict_error(
             conflict.first_conflicting_series_index,
-            conflict.second_conflicting_series_index,
+            conflict
+                .second_conflicting_series_index
+                .map_or(-1, |idx| idx as isize),
             &conflict.description,
             conflict.timestamp,
             metadata,
@@ -949,12 +953,6 @@ impl InstantVectorOperator for GroupedVectorVectorBinaryOperation {
             )?,
             _ => return Err("unsupported cardinality".into()),
         };
-        if last_one {
-            self.release_side(true, this_series.one_side);
-        }
-        if last_many {
-            self.release_side(false, this_series.many_side);
-        }
         Ok(result)
     }
 }

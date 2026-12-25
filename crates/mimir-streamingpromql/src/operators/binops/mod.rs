@@ -3,7 +3,6 @@
 pub mod and_unless;
 pub mod binary_operation;
 pub mod grouped;
-pub mod merge_series;
 pub mod one_to_one;
 pub mod operator_buffer;
 pub mod or;
@@ -15,4 +14,3 @@ pub use binary_operation::{
     fill_group_labels_func, filter_series, format_conflict_error, group_labels_func,
     vector_matching_group_key_func, BinaryOperationFunc, Hints, VectorVectorEvaluator,
 };
-pub use merge_series::{merge_series, MergeConflict};

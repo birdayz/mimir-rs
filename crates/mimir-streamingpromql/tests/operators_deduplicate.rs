@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use mimir_proto::client::streaming::MemoryConsumptionTracker;
+use mimir_proto::client::streaming::{MemoryConsumptionSource, MemoryConsumptionTracker};
 use mimir_streamingpromql::operators::deduplicate_and_merge::DeduplicateAndMerge;
 use mimir_streamingpromql::operators::test_operator::TestOperator;
+use mimir_streamingpromql::types::pool::{F_POINT_SIZE, H_POINT_SIZE};
 use mimir_streamingpromql::types::{
     FPoint, HPoint, InstantVectorOperator, InstantVectorSeriesData, SeriesMetadata, SeriesOperator,
 };
@@ -54,11 +55,31 @@ fn histogram_data(points: &[(i64, f64)]) -> InstantVectorSeriesData {
     }
 }
 
+fn account(data: &[InstantVectorSeriesData], tracker: &MemoryConsumptionTracker) {
+    for series in data {
+        for (bytes, source) in [
+            (
+                series.floats.capacity() as u64 * F_POINT_SIZE,
+                MemoryConsumptionSource::FPointSlices,
+            ),
+            (
+                series.histograms.capacity() as u64 * H_POINT_SIZE,
+                MemoryConsumptionSource::HPointSlices,
+            ),
+        ] {
+            tracker
+                .increase_memory_consumption_by_source(bytes, source)
+                .expect("no limit");
+        }
+    }
+}
+
 fn run_dedupe(
     series: Vec<Labels>,
     data: Vec<InstantVectorSeriesData>,
 ) -> Result<(Vec<SeriesMetadata>, Vec<InstantVectorSeriesData>), String> {
     let tracker = tracker();
+    account(&data, &tracker);
     let inner = TestOperator::new(series, data, Arc::clone(&tracker));
     let mut dedupe = DeduplicateAndMerge::new(Box::new(inner), Arc::clone(&tracker));
     let metadata = dedupe

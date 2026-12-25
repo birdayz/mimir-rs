@@ -7,7 +7,7 @@ use mimir_promql::posrange::PositionRange;
 use mimir_proto::client::streaming::MemoryConsumptionTracker;
 
 use crate::types::{
-    pool::{get_fpoint_slice, get_hpoint_slice},
+    pool::{get_fpoint_slice, get_hpoint_slice, put_fpoint_slice, put_hpoint_slice},
     Annotations, Error, FPoint, HPoint, InstantVectorOperator, InstantVectorSeriesData, Operator,
     OperatorEvaluationStats, PrepareParams, QueryTimeRange, ScalarData, ScalarOperator,
     SeriesMetadata, SeriesOperator,
@@ -101,18 +101,26 @@ impl InstantVectorOperator for StepInvariantInstantVectorOperator {
                 floats.push(FPoint::new(ts, value));
                 ts += self.original_time_range.interval_milliseconds;
             }
+            put_fpoint_slice(&mut data.floats, &self.tracker);
             data.floats = floats;
         } else if data.histograms.len() == 1 {
-            let source = data.histograms.first().and_then(|point| point.h.clone());
+            let source = data.histograms[0].h.take();
+            put_hpoint_slice(&mut data.histograms, &self.tracker);
             let mut histograms =
                 get_hpoint_slice(self.original_time_range.step_count, &self.tracker)?;
+            // FloatHistogram::copy drops the zero bucket of custom bucket histograms, so like Go only
+            // the steps after the first one get a copy.
+            let copy = source
+                .as_ref()
+                .map(|histogram| Arc::new((**histogram).copy()));
             let mut ts = self.original_time_range.start_t;
+            histograms.push(HPoint::new(ts, source));
+            ts += self.original_time_range.interval_milliseconds;
             while ts <= self.original_time_range.end_t {
                 histograms.push(HPoint::new(
                     ts,
-                    source
-                        .as_ref()
-                        .map(|histogram| Arc::new((**histogram).copy())),
+                    copy.as_ref()
+                        .map(|histogram| Arc::new((**histogram).clone())),
                 ));
                 ts += self.original_time_range.interval_milliseconds;
             }

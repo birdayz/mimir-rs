@@ -23,6 +23,8 @@ mod compaction;
 mod kafka;
 #[path = "w5_core_stack_mixed_conformance/mqe.rs"]
 mod mqe;
+#[path = "w5_core_stack_mixed_conformance/panics.rs"]
+mod panics;
 
 use mimir_conformance::twin::Impl;
 
@@ -44,6 +46,16 @@ fn t1c_mqe_go_frontend_go_scheduler_rust_querier() {
 #[test]
 fn t1d_mqe_all_rust_vs_all_go() {
     mqe::run_matrix(Impl::Rust, Impl::Rust, Impl::Rust, true);
+}
+
+#[test]
+fn t1e_panicking_query_fails_only_its_request() {
+    panics::queries();
+}
+
+#[test]
+fn t1f_panicking_rule_does_not_stop_its_group() {
+    panics::rules();
 }
 
 #[test]

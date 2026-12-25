@@ -276,27 +276,12 @@ fn emit_nhcb(op: ItemType, emit: &mut EmitAnnotationCallback<'_>) {
     }));
 }
 
-fn emit_counter_reset_collision(op: ItemType, emit: &mut EmitAnnotationCallback<'_>) {
-    let operation = if op == ItemType::Add {
-        HistogramOperation::Addition
-    } else {
-        HistogramOperation::Subtraction
-    };
-    emit(Box::new(move |_, pos| {
-        annotations::new_histogram_counter_reset_collision_warning(pos, operation)
-    }));
-}
-
 fn finish_histogram(
     mut h: FloatHistogram,
-    collision: bool,
     nhcb: bool,
     op: ItemType,
     emit: &mut EmitAnnotationCallback<'_>,
 ) -> Option<Arc<FloatHistogram>> {
-    if collision {
-        emit_counter_reset_collision(op, emit);
-    }
     if nhcb {
         emit_nhcb(op, emit);
     }
@@ -311,7 +296,7 @@ fn histogram_copy(h: &Arc<FloatHistogram>, mutate: bool) -> Arc<FloatHistogram> 
     if mutate {
         Arc::clone(h)
     } else {
-        Arc::new((**h).clone())
+        Arc::new((**h).copy())
     }
 }
 
@@ -335,9 +320,9 @@ fn add(
             };
             let other = if mutate_left { right_h } else { left_h };
             match Arc::make_mut(&mut out).add(other) {
-                Ok((collision, nhcb)) => (
+                Ok((_, nhcb)) => (
                     0.0,
-                    finish_histogram((*out).clone(), collision, nhcb, ItemType::Add, emit),
+                    finish_histogram((*out).clone(), nhcb, ItemType::Add, emit),
                     true,
                     true,
                     None,
@@ -375,9 +360,9 @@ fn sub(
                 Arc::make_mut(&mut out).add(left_h)
             };
             match result {
-                Ok((collision, nhcb)) => (
+                Ok((_, nhcb)) => (
                     0.0,
-                    finish_histogram((*out).clone(), collision, nhcb, ItemType::Sub, emit),
+                    finish_histogram((*out).clone(), nhcb, ItemType::Sub, emit),
                     true,
                     true,
                     None,
@@ -603,7 +588,7 @@ fn trim(
                 Arc::make_mut(&mut histogram).trim_buckets(r, upper);
                 (0.0, Some(histogram), true, true, None)
             } else {
-                let mut copy = (**h).clone();
+                let mut copy = (**h).copy();
                 copy.trim_buckets(r, upper);
                 (0.0, Some(Arc::new(copy)), true, true, None)
             }

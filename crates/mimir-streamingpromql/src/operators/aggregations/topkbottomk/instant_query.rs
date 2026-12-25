@@ -267,8 +267,8 @@ impl Operator for InstantQuery {
         let (param_stats, param_annotations) = self.param.finalize()?;
         stats.add(&param_stats)?;
         annotations.merge(&param_annotations);
-        annotations.merge(&self.annotations);
-        Ok((stats, annotations))
+        self.annotations.merge(&annotations);
+        Ok((stats, self.annotations.clone()))
     }
 }
 

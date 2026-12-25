@@ -109,7 +109,9 @@ pub fn last_over_time_definition() -> FunctionOverRangeVectorDefinition {
                 (Some(f), None) => Ok(RangeVectorStepResult::float(f.f)),
                 (Some(f), Some(h)) if f.t > h.t => Ok(RangeVectorStepResult::float(f.f)),
                 (_, Some(h)) => Ok(match h.h {
-                    Some(h) => RangeVectorStepResult::histogram(h),
+                    Some(h) => {
+                        RangeVectorStepResult::histogram(crate::types::histogram::copy_shared(h))
+                    }
                     None => RangeVectorStepResult::none(),
                 }),
             }
@@ -132,7 +134,9 @@ pub fn first_over_time_definition() -> FunctionOverRangeVectorDefinition {
                 (Some(f), None) => Ok(RangeVectorStepResult::float(f.f)),
                 (Some(f), Some(h)) if f.t < h.t => Ok(RangeVectorStepResult::float(f.f)),
                 (_, Some(h)) => Ok(match h.h {
-                    Some(h) => RangeVectorStepResult::histogram(h),
+                    Some(h) => {
+                        RangeVectorStepResult::histogram(crate::types::histogram::copy_shared(h))
+                    }
                     None => RangeVectorStepResult::none(),
                 }),
             }

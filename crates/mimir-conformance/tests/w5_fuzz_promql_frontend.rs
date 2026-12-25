@@ -542,6 +542,9 @@ impl XHist {
 }
 
 fn canonicalise(mut r: XResult, keep_order: bool) -> XResult {
+    if r.error.starts_with("unexpected inner operator type for ") {
+        r.error = without_pointers(&r.error);
+    }
     r.warnings.sort();
     r.infos.sort();
     for s in &mut r.vector {
@@ -564,11 +567,30 @@ fn canonicalise(mut r: XResult, keep_order: bool) -> XResult {
         s.hists.sort_by_key(|h| h.t);
     }
     if !keep_order {
-        r.vector
-            .sort_by(|a, b| a.metric.cmp(&b.metric).then(a.t.cmp(&b.t)));
-        r.matrix.sort_by(|a, b| a.metric.cmp(&b.metric));
+        // Only info() returns several series with the same labels, one per group of info series and
+        // in map order: streamingpromql/operators/functions/info.go, combineLabels.
+        r.vector.sort_by(|a, b| {
+            let order = a.metric.cmp(&b.metric).then(a.t.cmp(&b.t));
+            order.then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
+        });
+        r.matrix.sort_by(|a, b| {
+            let order = a.metric.cmp(&b.metric);
+            order.then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
+        });
     }
     r
+}
+
+/// Go formats the plan node of this error with `%+v` (planning/core/drop_name.go,
+/// MaterializeDropName), which prints the address of the inner node.
+fn without_pointers(text: &str) -> String {
+    let mut parts = text.split("0x");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str("0xPTR");
+        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_hexdigit()));
+    }
+    out
 }
 
 fn labels_to_map(labels: &Labels) -> BTreeMap<String, String> {
@@ -806,11 +828,18 @@ fn build_mimir_storage(series: &[GenSeries]) -> Arc<MemoryStorage> {
     Arc::new(MemoryStorage::new(out))
 }
 
-fn rust_mimir_result(q: &Q, series: &[GenSeries]) -> XResult {
+/// The two optimization pass sets MQE runs with: the ones Go's flags enable by default, and all of
+/// them (Go `NewTestEngineOpts`). The oracle engine of the same name uses the same set.
+const MQE_ENGINES: [&str; 2] = ["mimir-flag-defaults", "mimir"];
+
+fn rust_mimir_result(engine: &str, q: &Q, series: &[GenSeries]) -> XResult {
     let storage = build_mimir_storage(series);
+    let all_passes = engine == "mimir";
     let options = MimirEngineOptions {
         lookback_delta_ms: 5 * 60 * 1000,
         enable_delayed_name_removal: q.delayed,
+        enable_narrow_binary_selectors: all_passes,
+        enable_propagate_matchers: all_passes,
         ..MimirEngineOptions::default()
     };
     let limits = QueryLimits {
@@ -1063,10 +1092,15 @@ struct Tally {
     /// Compared queries on which Go's own result changes between runs (Go assembles range
     /// function results from a map, so aggregations over order-sensitive values are unstable).
     go_nondeterministic: usize,
+    /// Those of them on which no Go run gave the Rust result, but `explained_by_map_order` did.
+    go_order_proven: usize,
+    /// Those that crash Go, see `crashes_go_on_empty_label_name`.
+    go_crashes: usize,
     failures: Vec<String>,
 }
 
-const GO_STABILITY_RUNS: usize = 24;
+/// Go walks a map of two entries in the less likely order one time in eight.
+const GO_STABILITY_RUNS: usize = 100;
 
 /// `oracle_bin_ready` only checks that the binary was built; this checks that its
 /// `prom-query-exact` command answers, so an incompatible oracle cannot go unnoticed.
@@ -1079,7 +1113,7 @@ fn oracle_answers_prom_query_exact() {
         instant: true,
         delayed: false,
     };
-    for engine in ["prometheus", "mimir"] {
+    for engine in ["prometheus"].into_iter().chain(MQE_ENGINES) {
         let results = go_results(engine, &[], std::slice::from_ref(&probe));
         assert_eq!(1, results.len(), "{engine}");
         assert_eq!(
@@ -1090,66 +1124,327 @@ fn oracle_answers_prom_query_exact() {
     }
 }
 
-/// Whether Go gives different results for `q` across repeated runs; `known` is a run already made.
-fn go_is_nondeterministic(
+#[derive(Clone, Copy)]
+enum GoStability {
+    Stable,
+    /// Go's result changes between runs, and one of its results is the Rust one.
+    UnstableWithRustResult,
+    UnstableWithoutRustResult,
+}
+
+/// Repeats `q` on Go to find out whether its result changes; `known` is a run already made.
+fn go_stability(
     engine: &str,
     series: &[GenSeries],
     q: &Q,
     known: &XResult,
+    rust: &XResult,
     keep: bool,
-) -> bool {
-    let first = canonicalise(known.clone(), keep);
-    (0..GO_STABILITY_RUNS).any(|_| {
+) -> GoStability {
+    let mut stable = true;
+    for _ in 0..GO_STABILITY_RUNS {
         let again = go_results(engine, series, std::slice::from_ref(q)).remove(0);
-        canonicalise(again, keep) != first
+        let again = canonicalise(again, keep);
+        if again == *rust {
+            return GoStability::UnstableWithRustResult;
+        }
+        stable &= again == *known;
+    }
+    if stable {
+        GoStability::Stable
+    } else {
+        GoStability::UnstableWithoutRustResult
+    }
+}
+
+const ALL_ENGINES: [&str; 3] = ["prometheus", MQE_ENGINES[0], MQE_ENGINES[1]];
+
+fn rust_result(engine: &str, q: &Q, series: &[GenSeries]) -> XResult {
+    if engine == "prometheus" {
+        return rust_prom_result(q, series);
+    }
+    std::panic::catch_unwind(|| rust_mimir_result(engine, q, series)).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        XResult {
+            kind: "error".into(),
+            error: format!("panic: {message}"),
+            ..Default::default()
+        }
     })
 }
 
-fn run_differential(label: &str, series: &[GenSeries], queries: &[Q], tally: &mut Tally) {
-    let go_prom = go_results("prometheus", series, queries);
-    let go_mimir = go_results("mimir", series, queries);
-    let unsorted_series = series;
-    // TSDB-backed queriers hand series out sorted by label set; both Go queryables do the same.
+/// TSDB-backed queriers hand series out sorted by label set; both Go queryables do the same.
+fn sorted_series(series: &[GenSeries]) -> Vec<GenSeries> {
     let mut sorted = series.to_vec();
     sorted.sort_by_cached_key(GenSeries::rust_labels);
-    let series = &sorted[..];
+    sorted
+}
+
+#[derive(Clone, Copy)]
+struct Steps {
+    start_ms: i64,
+    end_ms: i64,
+    step_ms: i64,
+}
+
+/// Whether Go returns the series of `expr` in map order:
+/// - `count_values`: streamingpromql/operators/aggregations/count_values.go, SeriesMetadata, and
+///   vendored promql/engine.go, aggregationCountValues.
+/// - `topk` and `bottomk` with several groups: streamingpromql/operators/aggregations/topkbottomk/
+///   instant_query.go, SeriesMetadata.
+/// - Prometheus' range evaluation of anything but a plain selector: promql/engine.go, rangeEval
+///   and rangeEvalAgg assemble their result from a map of series.
+fn returns_map_order(engine: &str, expr: &mimir_promql::Expr) -> bool {
+    use mimir_promql::{Expr, ItemType, ValueType};
+    match expr {
+        Expr::Aggregate(a) if a.op == ItemType::CountValues => true,
+        Expr::Aggregate(a) if engine != "prometheus" => {
+            matches!(a.op, ItemType::TopK | ItemType::BottomK)
+                && (a.without || !a.grouping.is_empty())
+        }
+        Expr::Aggregate(_) | Expr::Binary(_) | Expr::Call(_) => {
+            engine == "prometheus" && expr.value_type() == ValueType::Vector
+        }
+        _ => false,
+    }
+}
+
+/// The innermost expression below `expr` that Go returns in map order, with the steps it is
+/// evaluated at.
+fn innermost_map_ordered(
+    engine: &str,
+    expr: &mimir_promql::Expr,
+    steps: Steps,
+) -> Result<Option<(std::ops::Range<usize>, Steps)>, String> {
+    let mut child_steps = steps;
+    if let mimir_promql::Expr::Subquery(s) = expr {
+        if s.range_expr.is_some() || s.step_expr.is_some() || s.original_offset_expr.is_some() {
+            return Err("subquery with duration expressions".into());
+        }
+        let (start, end) = s
+            .timestamp
+            .map_or((steps.start_ms, steps.end_ms), |t| (t, t));
+        let (range, offset) = (s.range_ns / 1_000_000, s.original_offset_ns / 1_000_000);
+        let step = if s.step_ns == 0 {
+            60_000
+        } else {
+            s.step_ns / 1_000_000
+        };
+        let first_after = start - offset - range;
+        child_steps = Steps {
+            start_ms: (first_after.div_euclid(step) + 1) * step,
+            end_ms: end - offset,
+            step_ms: step,
+        };
+        if child_steps.start_ms > child_steps.end_ms {
+            return Ok(None);
+        }
+    }
+    for child in expr.children() {
+        if let Some(found) = innermost_map_ordered(engine, &child, child_steps)? {
+            return Ok(Some(found));
+        }
+    }
+    if !returns_map_order(engine, expr) {
+        return Ok(None);
+    }
+    let pos = expr.position_range();
+    Ok(Some((pos.start as usize..pos.end as usize, steps)))
+}
+
+/// Proves that Go and Rust differ on `q` only because Go returns some series in map order.
+///
+/// Evaluates each such expression on its own and compares it regardless of order, stores its
+/// result as a metric, and puts that metric in its place. Storage has one order, so once all of
+/// them are replaced Go and Rust must agree on the rest of the query exactly.
+fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(), String> {
+    let at = |t: i64| format!("@ {}.{:03}", t / 1000, t % 1000);
+    let mut q_now = q.clone();
+    q_now.expr = q
+        .expr
+        .replace("@ start()", &at(q.start_ms))
+        .replace("@ end()", &at(q.end_ms));
+    let mut series = series.to_vec();
+    for n in 0.. {
+        let (Some(expr), Ok(())) = mimir_promql::promqlext::parse_expr(&q_now.expr) else {
+            return Err(format!("cannot parse {:?}", q_now.expr));
+        };
+        let steps = Steps {
+            start_ms: q.start_ms,
+            end_ms: q.end_ms,
+            step_ms: q.step_ms,
+        };
+        let Some((range, steps)) = innermost_map_ordered(engine, &expr, steps)? else {
+            if n == 0 {
+                return Err("nothing in this query is known to return map order".into());
+            }
+            break;
+        };
+        let part = Q {
+            expr: q_now.expr[range.clone()].to_string(),
+            start_ms: steps.start_ms,
+            end_ms: steps.end_ms,
+            step_ms: steps.step_ms,
+            instant: false,
+            delayed: q.delayed,
+        };
+        let go = go_results(engine, &series, std::slice::from_ref(&part)).remove(0);
+        let go = canonicalise(go, false);
+        let rust = canonicalise(rust_result(engine, &part, &sorted_series(&series)), false);
+        if go != rust || go.kind != "matrix" {
+            return Err(format!(
+                "{:?} differs on its own: {}",
+                part.expr,
+                describe_diff(&rust, &go)
+            ));
+        }
+        let name = format!("map_ordered_{n}");
+        for s in go.matrix {
+            if !s.hists.is_empty() {
+                return Err(format!("{:?} returns histograms", part.expr));
+            }
+            let mut labels = s.metric;
+            if let Some(original) = labels.insert("__name__".into(), name.clone()) {
+                if !s.drop_name {
+                    labels.insert("original_name".into(), original);
+                }
+            }
+            let mut stored = GenSeries {
+                labels: labels.into_iter().collect(),
+                ..Default::default()
+            };
+            let values: BTreeMap<i64, u64> = s.floats.iter().map(|p| (p.t, p.bits)).collect();
+            let mut t = steps.start_ms;
+            while t <= steps.end_ms {
+                stored
+                    .floats
+                    .push((t, values.get(&t).copied().unwrap_or(STALE_NAN_BITS)));
+                t += steps.step_ms;
+            }
+            series.push(stored);
+        }
+        q_now.expr.replace_range(
+            range,
+            &format!(
+                r#"label_replace(label_replace({name}, "__name__", "$1", "original_name", "(.*)"), "original_name", "", "", "")"#
+            ),
+        );
+    }
+    let keep = q.keeps_order();
+    let go = go_results(engine, &series, std::slice::from_ref(&q_now)).remove(0);
+    let go = canonicalise(go, keep);
+    let rust = canonicalise(rust_result(engine, &q_now, &sorted_series(&series)), keep);
+    if go == rust {
+        return Ok(());
+    }
+    Err(format!(
+        "{:?} differs: {}",
+        q_now.expr,
+        describe_diff(&rust, &go)
+    ))
+}
+
+/// Go adds the quantile label without checking its name (operators/functions/histogram_function.go,
+/// HistogramQuantilesFunction.SeriesMetadata). Dropping the metric name of such a series indexes the
+/// first byte of every label name (labels_stringlabels.go, DropReserved), which panics on "".
+fn crashes_go_on_empty_label_name(q: &Q, go: &XResult) -> bool {
+    go.error == "panic: runtime error: index out of range [0] with length 0"
+        && q.expr.contains("histogram_quantiles(")
+        && q.expr.contains(r#", "", "#)
+}
+
+/// What Go returns with "z" as the quantile label, as if that label had no name. The query keeps
+/// its length, and so the positions in annotations. Order is not kept: "" and "z" sort differently.
+fn go_result_for_empty_label_name(engine: &str, series: &[GenSeries], q: &Q) -> XResult {
+    let mut named = q.clone();
+    named.expr = q.expr.replace(r#", "", "#, r#", "z","#);
+    let mut r = go_results(engine, series, std::slice::from_ref(&named)).remove(0);
+    let metrics = r.vector.iter_mut().map(|s| &mut s.metric);
+    for metric in metrics.chain(r.matrix.iter_mut().map(|s| &mut s.metric)) {
+        if let Some(quantile) = metric.remove("z") {
+            metric.insert(String::new(), quantile);
+        }
+    }
+    without_labels_in_error(canonicalise(r, false))
+}
+
+fn without_labels_in_error(mut r: XResult) -> XResult {
+    let parts = r.error.split('{');
+    r.error = parts
+        .map(|part| part.split_once('}').map_or(part, |(_, rest)| rest))
+        .collect();
+    r
+}
+
+fn run_differential(label: &str, series: &[GenSeries], queries: &[Q], tally: &mut Tally) {
+    run_differential_on(&ALL_ENGINES, label, series, queries, tally);
+}
+
+fn run_differential_on(
+    engines: &[&str],
+    label: &str,
+    series: &[GenSeries],
+    queries: &[Q],
+    tally: &mut Tally,
+) {
+    let go: Vec<_> = engines
+        .iter()
+        .map(|engine| (*engine, go_results(engine, series, queries)))
+        .collect();
+    let sorted = sorted_series(series);
     for (i, q) in queries.iter().enumerate() {
         tally.cases += 1;
         let keep = q.keeps_order();
-        let gp = canonicalise(go_prom[i].clone(), keep);
-        let gm = canonicalise(go_mimir[i].clone(), keep);
-        let rp = canonicalise(rust_prom_result(q, series), keep);
-        let rm = canonicalise(rust_mimir_result(q, series), keep);
-        if gp == gm {
+        let go: Vec<_> = go
+            .iter()
+            .map(|(engine, results)| (*engine, canonicalise(results[i].clone(), keep)))
+            .collect();
+        if go[0].1 == go[1].1 {
             tally.go_engines_agree += 1;
-            if gp.kind == "error" {
+            if go[0].1.kind == "error" {
                 tally.go_both_error += 1;
             }
         }
-        let desc = format!(
-            "{label} {:?} instant={} start={} end={} step={} delayed={}",
-            q.expr, q.instant, q.start_ms, q.end_ms, q.step_ms, q.delayed
-        );
         let mut unstable = false;
-        if rp != gp {
-            if go_is_nondeterministic("prometheus", unsorted_series, q, &go_prom[i], keep) {
-                unstable = true;
-            } else {
-                tally.failures.push(format!(
-                    "PROM-ENGINE DIVERGENCE {desc}\n{}",
-                    describe_diff(&rp, &gp)
-                ));
+        for (engine, go) in &go {
+            let rust = canonicalise(rust_result(engine, q, &sorted), keep);
+            if rust == *go {
+                continue;
             }
-        }
-        if rm != gm {
-            if go_is_nondeterministic("mimir", unsorted_series, q, &go_mimir[i], keep) {
-                unstable = true;
-            } else {
-                tally.failures.push(format!(
-                    "MQE DIVERGENCE {desc}\n{}",
-                    describe_diff(&rm, &gm)
-                ));
+            if crashes_go_on_empty_label_name(q, go)
+                && without_labels_in_error(canonicalise(rust.clone(), false))
+                    == go_result_for_empty_label_name(engine, series, q)
+            {
+                tally.go_crashes += 1;
+                continue;
             }
+            let proof = match go_stability(engine, series, q, go, &rust, keep) {
+                GoStability::Stable => Err("Go is stable".to_string()),
+                GoStability::UnstableWithRustResult => Ok(()),
+                GoStability::UnstableWithoutRustResult => {
+                    let proof = explained_by_map_order(engine, series, q);
+                    tally.go_order_proven += usize::from(proof.is_ok());
+                    proof
+                }
+            };
+            let Err(reason) = proof else {
+                unstable = true;
+                continue;
+            };
+            let group = if *engine == "prometheus" {
+                "PROM-ENGINE"
+            } else {
+                "MQE"
+            };
+            tally.failures.push(format!(
+                "{group} DIVERGENCE {label} {:?} instant={} start={} end={} step={} delayed={} engine={engine} ({reason})\n{}",
+                q.expr, q.instant, q.start_ms, q.end_ms, q.step_ms, q.delayed,
+                describe_diff(&rust, go)
+            ));
         }
         if unstable {
             tally.go_nondeterministic += 1;
@@ -1682,10 +1977,367 @@ impl QueryGen<'_> {
     }
 }
 
+/// Series for what only `ExtendedQueryGen` queries: info metrics whose data labels change over time,
+/// and metrics that carry the identifying labels `info()` joins on.
+fn gen_extended_series(rng: &mut Rng) -> Vec<GenSeries> {
+    let mut out = Vec::new();
+    let interval = 30_000;
+    for job in ["a", "b"] {
+        for instance in ["x", "y"] {
+            let ids = [("job", job), ("instance", instance)];
+            let with = |name: &str, extra: &[(&str, &str)]| {
+                GenSeries::new(&[&[("__name__", name)], &ids[..], extra].concat())
+            };
+            let mut requests = with("requests_total", &[("code", *rng.pick(&["200", "500"]))]);
+            let mut v = 0.0;
+            for t in timeline(rng, interval, 10) {
+                v += rng.range(0, 9) as f64;
+                requests.floats.push((t, v.to_bits()));
+            }
+            out.push(requests);
+            let mut latency = with("latency", &[]);
+            latency.hists = gen_hist_series(rng, 1 + out.len() as u64 % 4, interval, 10);
+            out.push(latency);
+
+            let change = rng.range(4, 16) * interval;
+            for (k, version) in ["1.0", "2.0"].iter().enumerate() {
+                let mut target = with("target_info", &[("version", version), ("env", "prod")]);
+                for t in timeline(rng, interval, 0) {
+                    let first = t < change;
+                    if first == (k == 0) {
+                        target.floats.push((t, 1.0f64.to_bits()));
+                    } else if k == 0 && t == change && rng.chance(50) {
+                        target.floats.push((t, STALE_NAN_BITS));
+                    }
+                }
+                out.push(target);
+            }
+            if rng.chance(70) {
+                let mut build = with("build_info", &[("branch", *rng.pick(&["main", "dev"]))]);
+                for t in timeline(rng, interval, 30) {
+                    build.floats.push((t, 1.0f64.to_bits()));
+                }
+                out.push(build);
+            }
+        }
+    }
+    out
+}
+
+/// Generates what `QueryGen` never produces. It wraps `QueryGen` instead of extending it, so that
+/// the seeds of recorded differences keep their queries.
+struct ExtendedQueryGen<'a> {
+    rng: &'a mut Rng,
+}
+
+impl ExtendedQueryGen<'_> {
+    fn pick(&mut self, items: &[&str]) -> String {
+        self.rng.pick(items).to_string()
+    }
+
+    fn base(&mut self) -> QueryGen<'_> {
+        QueryGen { rng: self.rng }
+    }
+
+    fn top_level(&mut self) -> String {
+        if self.rng.chance(6) {
+            return self.scalar();
+        }
+        let inner = self.vector();
+        self.wrap(inner)
+    }
+
+    fn operand(&mut self) -> String {
+        match self.rng.below(6) {
+            0 => self.vector(),
+            1 => self.info_metric(),
+            2 => {
+                let g = self.pick(&["by (job)", "by (job, inst)", "without (inst)"]);
+                format!("sum {g} ({})", self.base().vsel(&["g", "c", "e"]))
+            }
+            3 => self.base().inst_vec(1),
+            _ => self.base().vsel(&["g", "c", "e", "sparse", "mixed"]),
+        }
+    }
+
+    fn info_metric(&mut self) -> String {
+        let m = self.pick(&["requests_total", "latency", "target_info", "build_info"]);
+        let mm = self.pick(&["", "", "{job=\"a\"}", "{instance=\"x\"}"]);
+        format!("{m}{mm}{}", self.base().modifiers())
+    }
+
+    fn vector(&mut self) -> String {
+        match self.rng.below(16) {
+            0..=3 => self.fill(),
+            4..=5 => self.info(),
+            6 => {
+                let quantiles = 1 + self.rng.below(4);
+                let phis: Vec<_> = (0..quantiles)
+                    .map(|_| {
+                        self.pick(&["0", "0.1", "0.5", "0.9", "0.99", "1", "1.5", "-1", "NaN"])
+                    })
+                    .collect();
+                let label = self.pick(&["q", "q", "q", "le", "job", "__name__", ""]);
+                let inner = self.histogram();
+                format!(
+                    "histogram_quantiles({inner}, \"{label}\", {})",
+                    phis.join(", ")
+                )
+            }
+            7..=8 => {
+                let op = self.pick(&["</", ">/"]);
+                let bound = self.scalar_literal();
+                match self.rng.below(5) {
+                    0 => format!("({} {op} {})", self.histogram(), self.operand()),
+                    1 => format!("({bound} {op} {})", self.histogram()),
+                    2 => format!("({} {op} on(job) {})", self.histogram(), self.histogram()),
+                    _ => format!("({} {op} {bound})", self.histogram()),
+                }
+            }
+            9 => {
+                let f = self.pick(&["acosh", "asinh", "atanh", "start_timestamp"]);
+                format!("{f}({})", self.operand())
+            }
+            10..=12 => self.range_function(),
+            13 => {
+                let op = self.pick(&["bitand", "bitor", "bitxor"]);
+                format!("({} {op} {})", self.operand(), self.operand())
+            }
+            14 => {
+                let names =
+                    self.pick(&["g|c", "g|e", "h.*", "c|requests_total", ".+_info", "nope"]);
+                format!("{{__name__=~\"{names}\"}}{}", self.base().modifiers())
+            }
+            _ => {
+                let op = self.pick(&["+", "*", "<", ">bool", "^"]);
+                format!("({} {op} {})", self.operand(), self.scalar())
+            }
+        }
+    }
+
+    fn wrap(&mut self, inner: String) -> String {
+        let g = self.pick(&[
+            "",
+            " by (job)",
+            " without (inst)",
+            " by (job, instance)",
+            " by ()",
+        ]);
+        match self.rng.below(22) {
+            0 => format!("sum{g} ({inner})"),
+            1 => format!("avg{g} ({inner})"),
+            2 => format!("count{g} ({inner})"),
+            3 => format!("topk{g} (scalar(count(g)) - 3, {inner})"),
+            4 => format!("quantile{g} (scalar(sum(sparse)) / 10, {inner})"),
+            5 => format!("count_values{g} (\"v\", {inner})"),
+            6 => format!("limitk{g} (2, {inner})"),
+            7 => format!("max_over_time(({inner})[5m:1m])"),
+            8 => format!("last_over_time(({inner})[{}:30s])", self.duration()),
+            9 => format!(
+                "sort_by_label({inner} or {}, \"kind\", \"inst\")",
+                self.operand()
+            ),
+            10 => format!("sort_desc({inner})"),
+            11 => format!("timestamp({inner})"),
+            12 => format!("histogram_count({inner})"),
+            13 => format!("({inner}) + on(job) group_left sum by (job) (c)"),
+            14 => format!("-({inner})"),
+            15 => format!("absent({inner})"),
+            _ => inner,
+        }
+    }
+
+    fn fill(&mut self) -> String {
+        let op = self.pick(&[
+            "+", "-", "*", "/", "%", "^", "atan2", "==", "!=", "<", "<=", ">", ">=", "==bool",
+            ">bool", "!=bool", "</", ">/",
+        ]);
+        let matching = self.pick(&[
+            "",
+            "",
+            " on(job)",
+            " on(job, inst)",
+            " on()",
+            " ignoring(inst)",
+            " ignoring(__name__)",
+            " ignoring(__name__, inst)",
+            " on(__name__, job)",
+            " on(job) group_left",
+            " on(job) group_right(inst)",
+        ]);
+        let values = [
+            "0", "1", "-1", "0.5", "NaN", "Inf", "-Inf", "1m", "0x10", "-2.5e3",
+        ];
+        let (a, b) = (self.pick(&values), self.pick(&values));
+        let modifier = match self.rng.below(5) {
+            0 => format!("fill_left({a})"),
+            1 => format!("fill_right({a})"),
+            2 => format!("fill_left({a}) fill_right({b})"),
+            3 => format!("fill_right({a}) fill_left({b})"),
+            _ => format!("fill({a})"),
+        };
+        let (lhs, rhs) = match self.rng.below(4) {
+            0 => (self.operand(), self.operand()),
+            1 => (self.histogram(), self.histogram()),
+            _ => (
+                self.base().vsel(&["g", "c", "sparse"]),
+                self.base().vsel(&["g", "c", "sparse", "empty"]),
+            ),
+        };
+        format!("({lhs} {op}{matching} {modifier} {rhs})")
+    }
+
+    fn info(&mut self) -> String {
+        let inner = match self.rng.below(5) {
+            0 => format!(
+                "rate({})",
+                self.pick(&["requests_total[2m]", "latency[2m]"])
+            ),
+            1 => self.operand(),
+            _ => self.info_metric(),
+        };
+        let selector = self.pick(&[
+            "",
+            "",
+            ", {version=~\".+\"}",
+            ", {version=\"2.0\"}",
+            ", {env=\"prod\"}",
+            ", {__name__=\"build_info\"}",
+            ", {__name__=~\".+_info\"}",
+            ", {__name__=~\".+_info\", branch=\"main\"}",
+            ", {__name__!=\"target_info\"}",
+            ", {nonexistent=~\".+\"}",
+            ", {nonexistent=\"\"}",
+            ", {job=\"a\"}",
+        ]);
+        format!("info({inner}{selector})")
+    }
+
+    fn histogram(&mut self) -> String {
+        match self.rng.below(6) {
+            0 => format!("rate({}[2m])", self.pick(&["h", "hi", "nhcb", "latency"])),
+            1 => format!(
+                "sum by (job) ({})",
+                self.pick(&["h", "hi", "hg", "latency"])
+            ),
+            2 => format!("rate({}[2m])", self.pick(&["hb_bucket", "c"])),
+            3 => self.base().vsel(&["hb_bucket", "g", "latency"]),
+            _ => self.base().vsel(&HISTS),
+        }
+    }
+
+    fn duration(&mut self) -> String {
+        self.pick(&[
+            "30s + 1m",
+            "2 * 45s",
+            "(1m + 15s) * 2",
+            "3m / 2",
+            "5m % 2m",
+            "2 ^ 7",
+            "max_of(30s, 1m)",
+            "min_of(5m, 90s)",
+            "max_of(step(), 1m)",
+            "step() + 1m",
+            "range()",
+            "range() + 1m",
+            "-(-90s)",
+            "90",
+            "0x3c",
+            "1m30s",
+        ])
+    }
+
+    fn range_function(&mut self) -> String {
+        let metric = self.pick(&["c", "g", "e", "h", "hi", "nhcb", "mixed", "requests_total"]);
+        let range = if self.rng.chance(50) {
+            self.duration()
+        } else {
+            self.pick(&["1m", "2m", "5m"])
+        };
+        let offset = match self.rng.below(5) {
+            0 => format!(
+                " offset {}",
+                self.pick(&[
+                    "(30s + 1m)",
+                    "step()",
+                    "-step()",
+                    "max_of(30s, step())",
+                    "-(1m)",
+                    "60"
+                ])
+            ),
+            _ => String::new(),
+        };
+        match self.rng.below(6) {
+            0..=2 => {
+                let f = self.pick(&[
+                    "rate",
+                    "increase",
+                    "delta",
+                    "changes",
+                    "resets",
+                    "rate",
+                    "increase",
+                    "last_over_time",
+                ]);
+                let modifier = self.pick(&["smoothed", "anchored"]);
+                format!("{f}({metric}[{range}] {modifier}{offset})")
+            }
+            3 => {
+                let modifier = self.pick(&["smoothed", "smoothed", "anchored"]);
+                format!("{metric} {modifier}{offset}")
+            }
+            4 => {
+                let f = self.pick(&[
+                    "ts_of_first_over_time",
+                    "ts_of_last_over_time",
+                    "ts_of_max_over_time",
+                    "ts_of_min_over_time",
+                ]);
+                format!("{f}({metric}[{range}]{offset})")
+            }
+            _ => {
+                let strategy = self.pick(&["", ", 0", ", 1", ", 2", ", 3"]);
+                match self.rng.below(3) {
+                    0 => format!("integral({metric}[{range}]{offset}{strategy})"),
+                    _ => format!("avg_over_time({metric}[{range}]{offset})"),
+                }
+            }
+        }
+    }
+
+    fn scalar_literal(&mut self) -> String {
+        self.pick(&[
+            "0", "1", "-1", "0.5", "2", "5", "-0.5", "10", "Inf", "-Inf", "NaN", "1e-3",
+        ])
+    }
+
+    fn scalar(&mut self) -> String {
+        let (a, b) = (self.scalar_literal(), self.scalar_literal());
+        match self.rng.below(7) {
+            0 => format!("max_of({a}, {b})"),
+            1 => format!("min_of(scalar(sum(g)), {b})"),
+            2 => self.pick(&["start()", "end()", "step()", "range()"]),
+            3 => self.pick(&["0x1F", "1_000", "5m", "1h30m"]),
+            4 => format!("-scalar({})", self.base().vsel(&["g", "sparse"])),
+            5 => format!("({a} </ {b})"),
+            _ => a,
+        }
+    }
+}
+
 fn gen_queries(rng: &mut Rng, count: usize) -> Vec<Q> {
+    gen_queries_with(rng, count, |rng| QueryGen { rng }.top_level())
+}
+
+fn gen_queries_with(
+    rng: &mut Rng,
+    count: usize,
+    mut generate: impl FnMut(&mut Rng) -> (String, bool),
+) -> Vec<Q> {
     let mut out = Vec::new();
     while out.len() < count {
-        let (expr, matrix_only) = QueryGen { rng }.top_level();
+        let (expr, matrix_only) = generate(rng);
         let delayed = rng.chance(20);
         let want_range = !matrix_only && rng.chance(45);
         if want_range {
@@ -1718,22 +2370,48 @@ fn gen_queries(rng: &mut Rng, count: usize) -> Vec<Q> {
 }
 
 fn run_fuzz(name: &str, seed: u64, datasets: usize, per_dataset: usize) {
+    run_fuzz_on(&ALL_ENGINES, false, name, seed, datasets, per_dataset);
+}
+
+fn run_fuzz_on(
+    engines: &[&str],
+    extended: bool,
+    name: &str,
+    seed: u64,
+    datasets: usize,
+    per_dataset: usize,
+) {
     oracle_bin_ready();
     oracle_answers_prom_query_exact();
     let mut rng = Rng::new(seed);
     let mut tally = Tally::default();
     for d in 0..datasets {
-        let series = gen_dataset(&mut rng);
-        let queries = gen_queries(&mut rng, per_dataset);
-        run_differential(&format!("{name}[ds{d}]"), &series, &queries, &mut tally);
+        let mut series = gen_dataset(&mut rng);
+        let queries = if extended {
+            series.extend(gen_extended_series(&mut rng));
+            gen_queries_with(&mut rng, per_dataset, |rng| {
+                (ExtendedQueryGen { rng }.top_level(), false)
+            })
+        } else {
+            gen_queries(&mut rng, per_dataset)
+        };
+        run_differential_on(
+            engines,
+            &format!("{name}[ds{d}]"),
+            &series,
+            &queries,
+            &mut tally,
+        );
     }
     TOTAL_PROMQL_CASES.fetch_add(tally.cases, Ordering::SeqCst);
     eprintln!(
-        "{name}: cases={} go-engines-agree={} (both-error={}) go-nondeterministic={} failures={}",
+        "{name}: cases={} go-engines-agree={} (both-error={}) go-nondeterministic={} (order-proven={}) go-crashes={} failures={}",
         tally.cases,
         tally.go_engines_agree,
         tally.go_both_error,
         tally.go_nondeterministic,
+        tally.go_order_proven,
+        tally.go_crashes,
         tally.failures.len()
     );
     assert_eq!(
@@ -1767,6 +2445,210 @@ fn fuzz_promql_classic_vs_mqe_vs_go_seed_b() {
     run_fuzz("seed_b", 0xB0B, 4, 80);
 }
 
+/// Queries reduced from seeds on which the Rust MQE once differed from Go, grouped by cause.
+const MQE_REGRESSION_QUERIES: &[&str] = &[
+    // Duplicate series on the "one" side of a grouped match.
+    "c - ignoring(__name__, inst) group_right(inst) sparse",
+    "g atan2 ignoring(__name__, inst) group_right(inst) c",
+    // Which series a one-to-one conflict names.
+    "c > on() c",
+    "g * on(job) sum by (job) (g)",
+    "sum by (job) (c) - on(job) e",
+    "g offset 1m == on() c{job=~\"a|b\"}",
+    // Counter reset collisions are not reported by binary operations.
+    "h - h",
+    "hi - h",
+    "h @ 123.456 + h",
+    "histogram_quantile(-1, h offset 1m - h)",
+    // Histograms without buckets, with NaN counts, or with a NaN zero bucket.
+    "nhcb * NaN",
+    "nhcb @ end() * NaN",
+    "nhcb @ start() / 0",
+    "-avg_over_time(nhcb[1m] @ start())",
+    "last_over_time((nhcb * NaN)[3m:1m])",
+    "histogram_quantile(0, h / 0)",
+    "histogram_quantile(0.5, hi / 0)",
+    "histogram_quantile(0.9, h / 0)",
+    "histogram_quantile(0, mixed * NaN)",
+    "histogram_quantile(0.9, nhcb * NaN)",
+    "histogram_fraction(0, 5, h / 0)",
+    "histogram_fraction(-1, 5, nhcb * NaN)",
+    "count_values(\"v\", nhcb @ start() / 0)",
+    // Label rewrites followed by a function that drops the metric name.
+    "log10(label_join(label_join(c, \"__name__\", \"\", \"job\"), \"job\", \"-\"))",
+    "deg(label_join(c, \"__name__\", \",\", \"job\", \"inst\"))",
+    "abs(label_replace({__name__=~\"g|c\"}, \"job\", \"x\", \"\", \"\"))",
+    "topk(3, label_join(g, \"__name__\", \"-\", \"nope\", \"job\")) without (job, inst)",
+    "month(g offset 1m or ignoring(inst) c)",
+    // Sample timestamps of a step invariant selector.
+    "timestamp(+g @ end())",
+    "timestamp((g @ 123.456))",
+    "timestamp(g @ start())",
+    // Position of an annotation that both an operator and its operand raise.
+    "quantile(1.5, quantile by (job) (1.5, g))",
+    "quantile(1.5, quantile_over_time(1.5, g[5m]))",
+    "topk(1, sum(h) + sum(h) > 0)",
+    // Orderings that depend on Go's sort algorithm or on a non-transitive comparison.
+    "sort_by_label_desc(e or c, \"job\", \"inst\")",
+    "sort_by_label(e or c, \"job\", \"inst\")",
+    "sort(e or c * 0)",
+    "sort_desc(e or c * 0)",
+    "quantile_over_time(0.5, e[5m])",
+    "quantile(0.5, e or c * 0 or -(g * 0))",
+    // Expressions the planner proves empty.
+    "sort(vector(time()) + on() (vector(0) == 1))",
+    "sort(vector(time()) + on() (vector(1) == 1))",
+    "sort(vector(time()) + on() (vector(0) == bool 1))",
+    "g and on() (vector(1) == 1)",
+    "g or (vector(0) == 1)",
+    "g unless (c{job=\"a\",job=\"b\"})",
+    "sort(g{job=\"b\"} ^ on(job) sum by (job) (c{job=\"c\"}))",
+    "sort(timestamp(g) < 0)",
+    "absent(rate(c{job=\"a\",job=\"b\"}[1m]))",
+    "g{job=\"a\",job!=\"a\"}",
+    // Selectors narrowed by the other side of a binary operation.
+    "avg(c) * on(job) group_left vector(2)",
+    "vector(2) unless on(job) stdvar(c)",
+    "max by (job) (c{job=\"a\"}) > ignoring(inst) quantile by (job) (2, g)",
+    "count_values(\"job\", g) + on(job) sum by (job) (c)",
+    "label_replace(g, \"job\", \"b\", \"job\", \".*\") * on(job, inst) c",
+    // Errors of duration expressions, and the order they are evaluated in.
+    "rate(c[range()])",
+    "g offset (30s / (step() - step()))",
+    "max_over_time(g[(1m - 2m):(1m - 3m)])",
+    // Duplicate quantiles only matter at steps where a group has samples.
+    "histogram_quantiles(rate(h[1m]), \"q\", 0.5, 0.5)",
+    "histogram_quantiles(g, \"q\", 0.1, 0.1)",
+    // Go panics on a label without a name when it drops the metric name.
+    "histogram_quantiles(h, \"\", 0.5, 0.9)",
+    "-scalar(g @ end())",
+    "-(-scalar(g))",
+    // Errors of right groups that only a fill modifier evaluates.
+    "e < on(job) fill_right(1) g",
+    "g{job=\"a\"} + on(job) fill_right(0) (g + on(job) g)",
+    "topk by (job) (2, g) and limitk(1, topk by (job) (1, g))",
+    // Float texts.
+    "sum({__name__=~\"h|nhcb\"})",
+    "avg(rate({__name__=~\"h|nhcb\"}[2m]))",
+    "count_values(\"v\", exp(g) * 1e10)",
+    "count_values(\"v\", h * 1e10)",
+    "quantile(1000000, g)",
+    "quantile(-1e-7, g)",
+    "quantile(Inf, g)",
+    "limit_ratio(1.0000001e7, g)",
+    "quantile_over_time(-Inf, g[1m])",
+];
+
+fn regression_cases(exprs: &[&str]) -> Vec<Q> {
+    let ranges = [
+        (0, 0, true),
+        (300_000, 300_000, true),
+        (720_000, 720_000, true),
+        (0, 300_000, false),
+    ];
+    exprs
+        .iter()
+        .flat_map(|expr| {
+            ranges.iter().flat_map(move |&(start_ms, end_ms, instant)| {
+                [false, true].map(|delayed| Q {
+                    expr: (*expr).to_string(),
+                    start_ms,
+                    end_ms,
+                    step_ms: 60_000,
+                    instant,
+                    delayed,
+                })
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn mqe_regression_queries_match_go() {
+    oracle_bin_ready();
+    oracle_answers_prom_query_exact();
+    let mut tally = Tally::default();
+    let queries = regression_cases(MQE_REGRESSION_QUERIES);
+    let mut rng = Rng::new(0x4E47);
+    for d in 0..3 {
+        let series = gen_dataset(&mut rng);
+        run_differential_on(
+            &MQE_ENGINES,
+            &format!("regression[ds{d}]"),
+            &series,
+            &queries,
+            &mut tally,
+        );
+    }
+    assert_eq!(3 * queries.len(), tally.cases);
+    assert_no_failures(&tally);
+}
+
+fn assert_no_failures(tally: &Tally) {
+    assert!(
+        tally.failures.is_empty(),
+        "{} divergence(s):\n{}",
+        tally.failures.len(),
+        tally.failures.join("\n")
+    );
+}
+
+/// Sweep seeds on which the Rust MQE once differed from Go, one per cause.
+#[test]
+fn mqe_regression_seeds_match_go() {
+    oracle_bin_ready();
+    oracle_answers_prom_query_exact();
+    let mut tally = Tally::default();
+    for seed in [
+        100_001, 100_017, 100_038, 100_245, 100_541, 100_619, 100_916, 101_176, 101_323, 101_586,
+        101_592, 101_715,
+    ] {
+        let mut rng = Rng::new(seed);
+        for d in 0..3 {
+            let series = gen_dataset(&mut rng);
+            let queries = gen_queries(&mut rng, 80);
+            run_differential_on(
+                &MQE_ENGINES,
+                &format!("sweep{seed}[ds{d}]"),
+                &series,
+                &queries,
+                &mut tally,
+            );
+        }
+    }
+    assert_eq!(12 * 3 * 80, tally.cases);
+    assert_no_failures(&tally);
+}
+
+/// Queries over the series of `gen_extended_series`.
+const MQE_INFO_REGRESSION_QUERIES: &[&str] = &[
+    "info(requests_total offset -1m)",
+    "info(build_info offset -1m, {job=\"a\"})",
+    "info(sum_over_time(requests_total[1m:30s] offset -1m), {version=~\".+\"})",
+    "info(rate(requests_total[2m]), {nonexistent=\"\"})",
+    "max_over_time(info(rate(requests_total[2m]), {nonexistent=\"\"})[5m:1m])",
+];
+
+#[test]
+fn mqe_info_regression_queries_match_go() {
+    oracle_bin_ready();
+    let mut tally = Tally::default();
+    let queries = regression_cases(MQE_INFO_REGRESSION_QUERIES);
+    let mut rng = Rng::new(0x1F0);
+    for d in 0..3 {
+        let series = gen_extended_series(&mut rng);
+        let label = format!("info-regression[ds{d}]");
+        run_differential_on(&MQE_ENGINES, &label, &series, &queries, &mut tally);
+    }
+    assert_eq!(3 * queries.len(), tally.cases);
+    assert_no_failures(&tally);
+}
+
+#[test]
+fn fuzz_mqe_extended_syntax_vs_go() {
+    run_fuzz_on(&MQE_ENGINES, true, "extended", 0xE87, 4, 80);
+}
+
 #[test]
 fn fuzz_promql_seeds_that_found_classic_engine_bugs() {
     for seed in [100662, 100675, 101234, 101442, 101806, 101815, 200007] {
@@ -1784,10 +2666,17 @@ fn fuzz_promql_exploratory_sweep() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1000);
+    let extended = std::env::var("W5_SWEEP_EXTENDED").is_ok_and(|v| v == "1");
+    let engines: &[&str] = match std::env::var("W5_SWEEP_ENGINES").as_deref() {
+        Ok("mqe") => &MQE_ENGINES,
+        _ => &ALL_ENGINES,
+    };
     let mut failures = Vec::new();
     for i in 0..n {
         let seed = base + i;
-        let r = std::panic::catch_unwind(|| run_fuzz(&format!("sweep{seed}"), seed, 3, 80));
+        let r = std::panic::catch_unwind(|| {
+            run_fuzz_on(engines, extended, &format!("sweep{seed}"), seed, 3, 80)
+        });
         if let Err(e) = r {
             let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
             failures.push(msg);

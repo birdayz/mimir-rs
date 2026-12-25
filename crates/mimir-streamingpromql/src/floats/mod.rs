@@ -35,12 +35,8 @@ pub fn quantile(q: f64, values: &mut [f64]) -> f64 {
         return f64::INFINITY;
     }
 
-    values.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
-    });
+    // Go's slices.Sort treats -0 and 0 as equal, so which one a rank selects depends on its algorithm.
+    mimir_common::gosort::sort_by(values, |a, b| (a.is_nan() && !b.is_nan()) || a < b);
     let n = values.len() as f64;
     let rank = q * (n - 1.0);
     let lower_index = rank.floor().max(0.0);

@@ -171,7 +171,7 @@ fn call_binop(
 }
 
 #[test]
-fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
+fn p0_7_histogram_binop_preserves_counter_reset_hint_and_compacts() {
     let add_fn = arithmetic_and_comparison_operation_func(mimir_promql::ItemType::Add).unwrap();
     let sub_fn = arithmetic_and_comparison_operation_func(mimir_promql::ItemType::Sub).unwrap();
     let mul_fn = arithmetic_and_comparison_operation_func(mimir_promql::ItemType::Mul).unwrap();
@@ -190,13 +190,11 @@ fn p0_7_histogram_binop_preserves_counter_reset_hint_compacts_and_warns() {
     });
     let h_not_reset = Arc::new(exp_hist(3.0, 6.0, CounterResetHint::NotCounterReset));
 
-    // ADD: must NOT force GaugeType, MUST compact leading/trailing zero buckets, and MUST emit collision warning.
+    // ADD: must NOT force GaugeType, MUST compact leading/trailing zero buckets. Go discards the
+    // counter reset collision FloatHistogram.Add reports (binops/binary_operation.go).
     let (out_add, add_warnings) = call_binop(add_fn, 0.0, 0.0, Some(&h_reset), Some(&h_not_reset));
     assert_ne!(out_add.counter_reset_hint, CounterResetHint::GaugeType);
-    assert!(
-        !add_warnings.is_empty(),
-        "expected counter reset collision warning on CounterReset + NotCounterReset"
-    );
+    assert!(add_warnings.is_empty());
 
     // SUB: MUST set GaugeType and compact.
     let (out_sub, _) = call_binop(sub_fn, 0.0, 0.0, Some(&h_reset), Some(&h_not_reset));

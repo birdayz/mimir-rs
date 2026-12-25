@@ -28,7 +28,7 @@ const POINTS: i64 = 61;
 const JOBS: [&str; 3] = ["api", "db", "web"];
 const BUCKETS: [&str; 4] = ["0.1", "0.5", "1", "+Inf"];
 
-fn data_layer(root: &Path, compression: &str) -> String {
+pub fn data_layer(root: &Path, compression: &str) -> String {
     format!(
         r#"blocks_storage:
   backend: filesystem

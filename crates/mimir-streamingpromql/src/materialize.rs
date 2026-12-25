@@ -15,8 +15,7 @@ use mimir_proto::streamingpromqlpb::core::{AggregationOperation, BinaryOperation
 
 use crate::operators::aggregations::count_values::CountValues;
 use crate::operators::aggregations::limitklimitratio::operator::Operator as LimitOperator;
-use crate::operators::aggregations::topkbottomk::instant_query::InstantQuery as TopKInstantQuery;
-use crate::operators::aggregations::topkbottomk::range_query::RangeQuery as TopKRangeQuery;
+use crate::operators::aggregations::topkbottomk::topk_bottomk;
 use crate::operators::aggregations::{Aggregation, QuantileAggregation};
 use crate::operators::binops::and_unless::AndUnlessBinaryOperation;
 use crate::operators::binops::binary_operation::Hints;
@@ -357,16 +356,26 @@ pub fn materialize_node(
         )));
     }
     if let Some(n) = node.as_any().downcast_ref::<DropName>() {
-        return match materialize_node(child(n, 0, "DropName")?, time_range, ctx)? {
+        let inner_node = child(n, 0, "DropName")?;
+        return match materialize_node(inner_node, time_range, ctx)? {
             MaterializedOperator::Instant(inner) => Ok(MaterializedOperator::Instant(Box::new(
                 DropNameInstant::new(inner, Arc::clone(&ctx.memory_tracker)),
             ))),
             MaterializedOperator::Range(inner) => Ok(MaterializedOperator::Range(Box::new(
                 DropNameRange::new(inner, Arc::clone(&ctx.memory_tracker)),
             ))),
-            _ => Err(Error::Message(
-                "unexpected inner operator type for DropName".into(),
-            )),
+            _ => Err(Error::Message(format!(
+                "unexpected inner operator type for &{{NodeIdentifier:{{NodeId:{}}} DropNameDetails:&DropNameDetails{{}} Inner:{:p}}} DropName node, this is a bug: {}",
+                n.node_id,
+                std::ptr::from_ref(inner_node).cast::<()>(),
+                match inner_node.node_type() {
+                    crate::planning::NodeType::UnaryExpression => "*scalars.UnaryNegationOfScalar",
+                    crate::planning::NodeType::StepInvariantExpression => {
+                        "*operators.StepInvariantScalarOperator"
+                    }
+                    _ => "types.Operator",
+                }
+            ))),
         };
     }
     if let Some(n) = node.as_any().downcast_ref::<StepInvariantExpression>() {
@@ -664,29 +673,16 @@ fn materialize_aggregate(
     use AggregationOperation as A;
     if op == A::AGGREGATION_TOPK as i32 || op == A::AGGREGATION_BOTTOMK as i32 {
         let param = materialize_scalar(child(node, 1, "AggregateExpression")?, time_range, ctx)?;
-        return Ok(if time_range.is_instant {
-            Box::new(TopKInstantQuery::new(
-                inner,
-                param,
-                time_range,
-                node.details.grouping.clone(),
-                node.details.without,
-                op == A::AGGREGATION_TOPK as i32,
-                Arc::clone(&ctx.memory_tracker),
-                pos,
-            ))
-        } else {
-            Box::new(TopKRangeQuery::new(
-                inner,
-                param,
-                time_range,
-                node.details.grouping.clone(),
-                node.details.without,
-                op == A::AGGREGATION_TOPK as i32,
-                Arc::clone(&ctx.memory_tracker),
-                pos,
-            ))
-        });
+        return Ok(topk_bottomk::new(
+            inner,
+            param,
+            time_range,
+            node.details.grouping.clone(),
+            node.details.without,
+            op == A::AGGREGATION_TOPK as i32,
+            Arc::clone(&ctx.memory_tracker),
+            pos,
+        ));
     }
     if op == A::AGGREGATION_LIMITK as i32 || op == A::AGGREGATION_LIMIT_RATIO as i32 {
         let param = materialize_scalar(child(node, 1, "AggregateExpression")?, time_range, ctx)?;
@@ -985,10 +981,7 @@ fn materialize_function(
             crate::planning::core::info_select_timestamp_and_offset(node.args[0].as_ref());
         if uniform {
             if let Some(FunctionOperator::Info(info)) = args.get_mut(1) {
-                info.set_timestamp_and_offset(
-                    timestamp,
-                    i64::try_from(offset.as_millis()).unwrap_or(i64::MAX),
-                );
+                info.set_timestamp_and_offset(timestamp, offset / 1_000_000);
             }
         }
     }
