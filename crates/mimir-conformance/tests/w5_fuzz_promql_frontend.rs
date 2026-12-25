@@ -1262,12 +1262,21 @@ fn sorted_series(series: &[GenSeries]) -> Vec<GenSeries> {
     sorted
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Steps {
     start_ms: i64,
     end_ms: i64,
     step_ms: i64,
 }
+
+impl Steps {
+    fn last_ms(self) -> i64 {
+        self.start_ms + (self.end_ms - self.start_ms) / self.step_ms * self.step_ms
+    }
+}
+
+/// How the proof evaluates a query on the Rust engine.
+type RustEval<'a> = &'a dyn Fn(&str, &Q, &[GenSeries]) -> XResult;
 
 /// Whether Go returns the series of `expr` in map order.
 ///
@@ -1353,23 +1362,264 @@ fn replaceable_exprs(expr: &mimir_promql::Expr) -> usize {
     )) + expr.children().iter().map(replaceable_exprs).sum::<usize>()
 }
 
+/// `pos`, extended until its parentheses are balanced: the position of a duration expression does not
+/// include all of them.
+fn balance_parens(text: &str, mut pos: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    loop {
+        let count = |paren| text[pos.clone()].matches(paren).count();
+        let extended = match count('(').cmp(&count(')')) {
+            std::cmp::Ordering::Equal => return pos,
+            std::cmp::Ordering::Greater => text[pos.end..]
+                .find(')')
+                .map(|i| pos.start..pos.end + i + 1),
+            std::cmp::Ordering::Less => text[..pos.start].rfind('(').map(|i| i..pos.end),
+        };
+        let Some(extended) = extended else {
+            return pos;
+        };
+        pos = extended;
+    }
+}
+
 struct MapOrderProof<'a> {
     engine: &'a str,
     series: &'a [GenSeries],
     query: &'a Q,
+    rust: RustEval<'a>,
 }
 
 impl MapOrderProof<'_> {
-    fn part(&self, expr: &mimir_promql::Expr, steps: Steps) -> Q {
-        let pos = expr.position_range();
-        Q {
-            expr: self.query.expr[pos.start as usize..pos.end as usize].to_string(),
+    /// The step that Go evaluates `step()` with, which is the one of the whole query also within a
+    /// subquery, and zero for an instant query: vendored promql/engine.go, PreprocessExpr.
+    fn context_step_ms(&self) -> i64 {
+        if self.query.instant {
+            0
+        } else {
+            self.query.step_ms
+        }
+    }
+
+    fn duration_ms(&self, expr: &mimir_promql::Expr, allow_negative: bool) -> Result<i64, String> {
+        let range_ms = self.query.end_ms - self.query.start_ms;
+        mimir_promql::engine::durations::calculate_duration(
+            Duration::from_millis(self.context_step_ms() as u64),
+            Duration::from_millis(range_ms as u64),
+            expr,
+            allow_negative,
+        )
+        .map(|ns| ns / 1_000_000)
+    }
+
+    /// The steps that `subquery` is evaluated at if its parent is evaluated at `steps`: vendored
+    /// promql/engine.go, subqueryEvaluationTimes, and streamingpromql/planning/core/subquery.go,
+    /// SubqueryChildrenTimeRange. Without a step in the range, the result ends before it starts.
+    fn subquery_steps(
+        &self,
+        subquery: &mimir_promql::SubqueryExpr,
+        steps: Steps,
+    ) -> Result<Steps, String> {
+        let offset = match &subquery.original_offset_expr {
+            Some(expr) => self.duration_ms(expr, true)?,
+            None => subquery.original_offset_ns / 1_000_000,
+        };
+        let step = match &subquery.step_expr {
+            Some(expr) => self.duration_ms(expr, false)?,
+            None if subquery.step_ns == 0 => 60_000,
+            None => subquery.step_ns / 1_000_000,
+        };
+        let range = match &subquery.range_expr {
+            Some(expr) => self.duration_ms(expr, false)?,
+            None => subquery.range_ns / 1_000_000,
+        };
+        let (start, end) = subquery
+            .timestamp
+            .map_or((steps.start_ms, steps.last_ms()), |t| (t, t));
+        Ok(Steps {
+            start_ms: ((start - offset - range).div_euclid(step) + 1) * step,
+            end_ms: end - offset,
+            step_ms: step,
+        })
+    }
+
+    /// Checks `subquery_steps` against the steps that Go evaluates a subquery with the same range,
+    /// step, offset and timestamp at.
+    fn check_subquery_steps(&self, subquery: &mimir_promql::SubqueryExpr) -> Result<(), String> {
+        let modifiers = &self.query.expr
+            [subquery.expr.position_range().end as usize..subquery.end_pos as usize];
+        let queries = ["min_over_time", "max_over_time", "count_over_time"].map(|f| Q {
+            expr: format!("{f}(vector(time()){modifiers})"),
+            ..self.query.clone()
+        });
+        let mut go = Vec::new();
+        for (query, result) in queries.iter().zip(go_results(self.engine, &[], &queries)) {
+            if result.kind == "error" {
+                return Err(format!("{:?} returns {:?}", query.expr, result.error));
+            }
+            let points = result.matrix.iter().flat_map(|s| &s.floats);
+            let mut values: BTreeMap<i64, f64> =
+                points.map(|p| (p.t, f64::from_bits(p.bits))).collect();
+            values.extend(result.vector.iter().map(|s| (s.t, f64::from_bits(s.bits))));
+            go.push(values);
+        }
+        let mut t = self.query.start_ms;
+        while t <= self.query.end_ms {
+            let steps = Steps {
+                start_ms: t,
+                end_ms: t,
+                step_ms: self.query.step_ms,
+            };
+            let inner = self.subquery_steps(subquery, steps)?;
+            let want = (inner.start_ms <= inner.end_ms).then(|| {
+                let last = inner.last_ms();
+                let count = (last - inner.start_ms) / inner.step_ms + 1;
+                [
+                    inner.start_ms as f64 / 1000.0,
+                    last as f64 / 1000.0,
+                    count as f64,
+                ]
+            });
+            let got: Vec<_> = go.iter().filter_map(|v| v.get(&t).copied()).collect();
+            if got != want.map_or(Vec::new(), Vec::from) {
+                return Err(format!(
+                    "first, last and number of steps of {modifiers:?} at {t}: {got:?} in Go, not {want:?}"
+                ));
+            }
+            t += self.query.step_ms;
+        }
+        Ok(())
+    }
+
+    /// Where `expr` depends on the start, end or step of the query, and the value there.
+    fn context_values(
+        &self,
+        expr: &mimir_promql::Expr,
+        values: &mut Vec<(mimir_promql::PositionRange, String)>,
+    ) -> Result<(), String> {
+        use mimir_promql::Expr;
+        let mut durations = Vec::new();
+        match expr {
+            Expr::VectorSelector(v) => durations.push((&v.original_offset_expr, true)),
+            Expr::MatrixSelector(m) => durations.push((&m.range_expr, false)),
+            Expr::Subquery(s) => durations.extend([
+                (&s.original_offset_expr, true),
+                (&s.step_expr, false),
+                (&s.range_expr, false),
+            ]),
+            Expr::Call(c) if matches!(c.func.name.as_str(), "start" | "end" | "range" | "step") => {
+                let mut value = expr.clone();
+                mimir_streamingpromql::expression::preprocess_expr(
+                    &mut value,
+                    self.query.start_ms,
+                    self.query.end_ms,
+                    self.context_step_ms(),
+                )?;
+                let Expr::NumberLiteral(value) = value else {
+                    return Err(format!("{}() is not constant", c.func.name));
+                };
+                values.push((expr.position_range(), value.val.to_string()));
+            }
+            _ => {}
+        }
+        for (duration, allow_negative) in durations {
+            if let Some(duration) = duration {
+                let ms = self.duration_ms(duration, allow_negative)?;
+                values.push((duration.position_range(), format!("{ms}ms")));
+            }
+        }
+        for child in expr.children() {
+            self.context_values(&child, values)?;
+        }
+        Ok(())
+    }
+
+    /// `text`, a part of the query, with the values of what depends on the start, end and step of the
+    /// query, so that it can be evaluated with others.
+    fn without_context(&self, text: &str) -> Result<String, String> {
+        let mut values = Vec::new();
+        self.context_values(&parse(text)?, &mut values)?;
+        values.sort_by_key(|(pos, _)| std::cmp::Reverse(pos.start));
+        let mut out = text.to_string();
+        for (pos, value) in values {
+            let pos = balance_parens(text, pos.start as usize..pos.end as usize);
+            out.replace_range(pos, &value);
+        }
+        let mut left = Vec::new();
+        self.context_values(&parse(&out)?, &mut left)?;
+        if left.is_empty() {
+            Ok(out)
+        } else {
+            Err(format!("{out:?} still depends on the query"))
+        }
+    }
+
+    /// Checks that `text` returns the same on Go and Rust within the query, and that `replacement`
+    /// returns the same too.
+    fn check_without_context(
+        &self,
+        text: &str,
+        replacement: &str,
+        steps: Steps,
+    ) -> Result<(), String> {
+        let queries = [text, replacement].map(|part| Q {
+            expr: format!("last_over_time(({part})[{0}ms:{0}ms])", steps.step_ms),
+            ..self.query.clone()
+        });
+        let order = queries[0].order();
+        let rust = (self.rust)(self.engine, &queries[0], &sorted_series(self.series));
+        let rust = canonicalise(rust, &order);
+        let [mut go, mut replaced] = <[XResult; 2]>::try_from(
+            go_results(self.engine, self.series, &queries)
+                .into_iter()
+                .map(|r| canonicalise(r, &order))
+                .collect::<Vec<_>>(),
+        )
+        .expect("one result per query");
+        if go != rust || go.kind == "error" {
+            return Err(format!(
+                "{:?} differs or fails: {}",
+                queries[0].expr,
+                describe_diff(&rust, &go)
+            ));
+        }
+        // Annotations contain positions, which the replacement moves.
+        for r in [&mut go, &mut replaced] {
+            r.warnings.clear();
+            r.infos.clear();
+        }
+        if go != replaced {
+            return Err(format!(
+                "{:?} is not {:?} in Go: {}",
+                queries[1].expr,
+                queries[0].expr,
+                describe_diff(&replaced, &go)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The expression at `pos` of the query, as a query of its own at `steps`.
+    fn part(&self, pos: std::ops::Range<usize>, steps: Steps) -> Result<Q, String> {
+        let text = &self.query.expr[pos];
+        let query_steps = Steps {
+            start_ms: self.query.start_ms,
+            end_ms: self.query.end_ms,
+            step_ms: self.query.step_ms,
+        };
+        let mut expr = text.to_string();
+        if self.query.instant || steps != query_steps {
+            expr = self.without_context(text)?;
+            if expr != text {
+                self.check_without_context(text, &expr, steps)?;
+            }
+        }
+        Ok(Q {
+            expr,
             start_ms: steps.start_ms,
             end_ms: steps.end_ms,
             step_ms: steps.step_ms,
             instant: false,
             delayed: self.query.delayed,
-        }
+        })
     }
 
     /// `label_replace` and `label_join` return one series for each of their input, in the same order,
@@ -1384,7 +1634,11 @@ impl MapOrderProof<'_> {
         {
             return Ok(false);
         }
-        let parts = [self.part(&call.args.0[0], steps), self.part(expr, steps)];
+        let part = |expr: &mimir_promql::Expr| {
+            let pos = expr.position_range();
+            self.part(pos.start as usize..pos.end as usize, steps)
+        };
+        let parts = [part(&call.args.0[0])?, part(expr)?];
         let results = go_results(self.engine, self.series, &parts);
         for (part, result) in parts.iter().zip(&results) {
             if result.kind != "matrix" {
@@ -1408,23 +1662,9 @@ fn innermost_map_ordered(
     let mut child_steps = steps;
     if let mimir_promql::Expr::Subquery(s) = expr {
         if s.range_expr.is_some() || s.step_expr.is_some() || s.original_offset_expr.is_some() {
-            return Err("subquery with duration expressions".into());
+            proof.check_subquery_steps(s)?;
         }
-        let (start, end) = s
-            .timestamp
-            .map_or((steps.start_ms, steps.end_ms), |t| (t, t));
-        let (range, offset) = (s.range_ns / 1_000_000, s.original_offset_ns / 1_000_000);
-        let step = if s.step_ns == 0 {
-            60_000
-        } else {
-            s.step_ns / 1_000_000
-        };
-        let first_after = start - offset - range;
-        child_steps = Steps {
-            start_ms: (first_after.div_euclid(step) + 1) * step,
-            end_ms: end - offset,
-            step_ms: step,
-        };
+        child_steps = proof.subquery_steps(s, steps)?;
         if child_steps.start_ms > child_steps.end_ms {
             return Ok(None);
         }
@@ -1447,7 +1687,12 @@ fn innermost_map_ordered(
 /// result as a metric, and puts that metric in its place. Storage has one order, so once all of
 /// them are replaced Go and Rust must agree on the rest of the query exactly. The order within the
 /// groups of `topk` and `bottomk` is not random, so it is compared before it is lost.
-fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(), String> {
+fn explained_by_map_order(
+    engine: &str,
+    series: &[GenSeries],
+    q: &Q,
+    rust: RustEval,
+) -> Result<(), String> {
     let at = |t: i64| format!("@ {}.{:03}", t / 1000, t % 1000);
     let mut q_now = q.clone();
     q_now.expr = q
@@ -1478,6 +1723,7 @@ fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(
             engine,
             series: &series,
             query: &q_now,
+            rust,
         };
         let found = innermost_map_ordered(&proof, &expr, steps)?
             .filter(|(range, _)| *range != top || !matches!(order, Order::WithinGroups { .. }));
@@ -1487,23 +1733,16 @@ fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(
             }
             break;
         };
-        let part = Q {
-            expr: q_now.expr[range.clone()].to_string(),
-            start_ms: steps.start_ms,
-            end_ms: steps.end_ms,
-            step_ms: steps.step_ms,
-            instant: false,
-            delayed: q.delayed,
-        };
+        let part = proof.part(range.clone(), steps)?;
         let go = go_results(engine, &series, std::slice::from_ref(&part)).remove(0);
         let go = canonicalise(go, &part.order());
-        let rust = rust_result(engine, &part, &sorted_series(&series));
-        let rust = canonicalise(rust, &part.order());
-        if go != rust {
+        let got = rust(engine, &part, &sorted_series(&series));
+        let got = canonicalise(got, &part.order());
+        if go != got {
             return Err(format!(
                 "{:?} differs on its own: {}",
                 part.expr,
-                describe_diff(&rust, &go)
+                describe_diff(&got, &go)
             ));
         }
         if n > 0 && go.kind == "error" {
@@ -1521,13 +1760,13 @@ fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(
         if let order @ Order::WithinGroups { .. } = once.order() {
             let go = go_results(engine, &series, std::slice::from_ref(&once)).remove(0);
             let go = canonicalise(go, &order);
-            let rust = rust_result(engine, &once, &sorted_series(&series));
-            let rust = canonicalise(rust, &order);
-            if go != rust {
+            let got = rust(engine, &once, &sorted_series(&series));
+            let got = canonicalise(got, &order);
+            if go != got {
                 return Err(format!(
                     "{:?} differs within a group: {}",
                     once.expr,
-                    describe_diff(&rust, &go)
+                    describe_diff(&got, &go)
                 ));
             }
         }
@@ -1576,15 +1815,15 @@ fn explained_by_map_order(engine: &str, series: &[GenSeries], q: &Q) -> Result<(
     }
     let go = go_results(engine, &series, std::slice::from_ref(&q_now)).remove(0);
     let go = canonicalise(go, &order);
-    let rust = rust_result(engine, &q_now, &sorted_series(&series));
-    let rust = canonicalise(rust, &order);
-    if go == rust {
+    let got = rust(engine, &q_now, &sorted_series(&series));
+    let got = canonicalise(got, &order);
+    if go == got {
         return Ok(());
     }
     Err(format!(
         "{:?} differs: {}",
         q_now.expr,
-        describe_diff(&rust, &go)
+        describe_diff(&got, &go)
     ))
 }
 
@@ -1675,7 +1914,7 @@ fn run_differential_on(
                 GoStability::Stable => Err("Go is stable".to_string()),
                 GoStability::UnstableWithRustResult => Ok(()),
                 GoStability::UnstableWithoutRustResult => {
-                    let proof = explained_by_map_order(engine, series, q);
+                    let proof = explained_by_map_order(engine, series, q, &rust_result);
                     tally.go_order_proven += usize::from(proof.is_ok());
                     proof
                 }
@@ -2909,6 +3148,7 @@ fn map_order_proof_follows_prometheus() {
             engine: "prometheus",
             series: &series,
             query: &query,
+            rust: &rust_result,
         };
         let expr = parse(expr).unwrap();
         proof.merges_series(&expr, steps)
@@ -2918,7 +3158,8 @@ fn map_order_proof_follows_prometheus() {
     assert_eq!(Ok(false), merges(r#"label_replace(b, "x", "y", "", "")"#));
     assert!(merges(r#"label_replace(b, "inst", "", "", "")"#).is_err());
 
-    let explain = |expr: &str| explained_by_map_order("prometheus", &series, &q(expr));
+    let explain =
+        |expr: &str| explained_by_map_order("prometheus", &series, &q(expr), &rust_result);
     assert_eq!(
         Ok(()),
         explain(r#"limitk(1, label_replace(abs(b), "x", "y", "", ""))"#)
@@ -2930,6 +3171,131 @@ fn map_order_proof_follows_prometheus() {
     assert_eq!(Ok(()), explain("limitk(1, abs(b) or utf8_指标)"));
     let error = explain(r#"label_replace(b, "x", "y", "", "")"#).unwrap_err();
     assert!(error.contains("nothing in this query"), "{error}");
+}
+
+#[test]
+fn map_order_proof_evaluates_duration_expressions() {
+    oracle_bin_ready();
+    let mut series = Vec::new();
+    for (i, (job, inst)) in [("a", "1"), ("a", "2"), ("b", "1"), ("b", "2")]
+        .iter()
+        .enumerate()
+    {
+        let mut s = GenSeries::new(&[("__name__", "g"), ("job", job), ("inst", inst)]);
+        for n in 0..40 {
+            let value = (n / 2 * 10 + i as i64) as f64;
+            s.floats.push((n * 15_000, value.to_bits()));
+        }
+        series.push(s);
+    }
+    let q = |expr: &str, instant: bool| Q {
+        expr: expr.into(),
+        start_ms: 301_000,
+        end_ms: if instant { 301_000 } else { 505_000 },
+        step_ms: 60_000,
+        instant,
+        delayed: false,
+    };
+
+    for modifiers in [
+        "[max_of(30s, 1m):30s]",
+        "[range() + 1s:step() / 2]",
+        "[(1m + 15s) * 2:20s] offset -(step() + 1m)",
+        "[2m:45s] offset (step() - 90s)",
+        "[1m % 50s:] offset max_of(step(), 30s)",
+        "[2m + 5s:45s] @ 123.456 offset (step() + 30s)",
+    ] {
+        for (engine, instant) in ALL_ENGINES
+            .iter()
+            .flat_map(|e| [false, true].map(|i| (*e, i)))
+        {
+            let query = q(&format!("sum_over_time(g{modifiers})"), instant);
+            let proof = MapOrderProof {
+                engine,
+                series: &series,
+                query: &query,
+                rust: &rust_result,
+            };
+            let mimir_promql::Expr::Call(call) = parse(&query.expr).unwrap() else {
+                panic!("{:?} is not a call", query.expr);
+            };
+            let mimir_promql::Expr::Subquery(subquery) = &call.args.0[0] else {
+                panic!("{:?} has no subquery", query.expr);
+            };
+            let checked = proof.check_subquery_steps(subquery);
+            if instant && modifiers.contains("/ 2]") {
+                let error = checked.unwrap_err();
+                assert!(error.contains("must be greater than 0"), "{error}");
+            } else {
+                assert_eq!(Ok(()), checked, "{modifiers} {engine} {instant}");
+            }
+        }
+    }
+
+    let part = "sum_over_time(g[max_of(30s, 2m)] offset -(step() / 2)) + step() + end() - start()";
+    let query = q(
+        &format!("last_over_time(({part})[max_of(30s, 1m):30s] offset step())"),
+        false,
+    );
+    let proof = MapOrderProof {
+        engine: "mimir",
+        series: &series,
+        query: &query,
+        rust: &rust_result,
+    };
+    let mimir_promql::Expr::Call(call) = parse(&query.expr).unwrap() else {
+        panic!("{:?} is not a call", query.expr);
+    };
+    let mimir_promql::Expr::Subquery(subquery) = &call.args.0[0] else {
+        panic!("{:?} has no subquery", query.expr);
+    };
+    let query_steps = Steps {
+        start_ms: query.start_ms,
+        end_ms: query.end_ms,
+        step_ms: query.step_ms,
+    };
+    let steps = proof.subquery_steps(subquery, query_steps).unwrap();
+    // The last step of the query is 481, not its end.
+    let expected = Steps {
+        start_ms: 210_000,
+        end_ms: 421_000,
+        step_ms: 30_000,
+    };
+    assert_eq!(expected, steps);
+    let pos = query.expr.find(part).unwrap();
+    assert_eq!(
+        "sum_over_time(g[120000ms] offset -30000ms) + 60 + 505 - 301",
+        proof.part(pos..pos + part.len(), steps).unwrap().expr
+    );
+
+    let explain = |expr: &str, instant: bool, rust: RustEval| {
+        explained_by_map_order("mimir", &series, &q(expr, instant), rust)
+    };
+    let fails_in_subquery = r#"last_over_time((sum by (job) (g) atan2 on(job) count_values by (job) ("v", g))[max_of(30s, 1m):30s])"#;
+    let picks_in_subquery =
+        r#"count_over_time((limitk(1, count_values("v", g)))[max_of(30s, 2m):30s])"#;
+    let context_in_part = r#"last_over_time((limitk(1, count_values("v", sum_over_time(g[max_of(30s, 2m)] offset -(step() / 2)) + step() + end() - start())))[step():step() / 2])"#;
+    let nested = r#"max_over_time((sum_over_time((limitk(1, count_values("v", g + range())))[step():step() / 4]))[range() / 2:step() / 2] offset (step() - 90s))"#;
+    for expr in [
+        fails_in_subquery,
+        picks_in_subquery,
+        context_in_part,
+        nested,
+    ] {
+        assert_eq!(Ok(()), explain(expr, false, &rust_result), "{expr}");
+    }
+    assert_eq!(Ok(()), explain(fails_in_subquery, true, &rust_result));
+    let error = explain(nested, true, &rust_result).unwrap_err();
+    assert!(error.contains("duration must be greater than 0"), "{error}");
+
+    let wrong_max_of = |engine: &str, q: &Q, series: &[GenSeries]| {
+        let expr = q.expr.replace("max_of(30s, 2m)", "min_of(30s, 2m)");
+        rust_result(engine, &Q { expr, ..q.clone() }, series)
+    };
+    for expr in [picks_in_subquery, context_in_part] {
+        let error = explain(expr, false, &wrong_max_of).unwrap_err();
+        assert!(error.contains("differs"), "{error}");
+    }
 }
 
 fn regression_cases(exprs: &[&str]) -> Vec<Q> {
@@ -3003,7 +3369,10 @@ fn map_order_explains_ties_from_info_at_one_step() {
         instant: true,
         delayed: false,
     };
-    assert_eq!(Ok(()), explained_by_map_order("prometheus", &series, &q));
+    assert_eq!(
+        Ok(()),
+        explained_by_map_order("prometheus", &series, &q, &rust_result)
+    );
 }
 
 /// Sweep seeds on which the Rust MQE once differed from Go, one per cause.
