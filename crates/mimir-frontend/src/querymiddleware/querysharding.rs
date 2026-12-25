@@ -69,6 +69,7 @@ pub fn embedded_queries_encode(queries: &[EmbeddedQuery]) -> Result<String, Midd
     serde_json::to_string(&EmbeddedQueries {
         concat: queries.to_vec(),
     })
+    .map(|json| super::astmapper::embedded::escape_like_go(&json))
     .map_err(|err| MiddlewareError::from(err.to_string()))
 }
 

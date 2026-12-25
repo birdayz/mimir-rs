@@ -369,3 +369,15 @@ fn test_sharded_querier_missing_embedded_query() {
     let set = querier.select(&[("__name__", EMBEDDED_QUERIES_METRIC_NAME)]);
     assert_eq!(set.err(), Some("missing embedded query"));
 }
+
+/// The encoded queries are a label value, which `absent` returns.
+#[test]
+fn embedded_queries_are_escaped_like_go_json() {
+    let encoded = embedded_query("a < 1 > 2 and b{x=\"&\"}");
+    assert_eq!(
+        encoded,
+        r#"{"Concat":[{"Expr":"a \u003c 1 \u003e 2 and b{x=\"\u0026\"}"}]}"#
+    );
+    let decoded = JsonCodec::decode(&encoded).expect("decode");
+    assert_eq!(decoded[0].expr.to_string(), "a < 1 > 2 and b{x=\"&\"}");
+}

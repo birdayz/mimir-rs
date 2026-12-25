@@ -4401,6 +4401,8 @@ fn fe_gen_cases(rng: &mut Rng, random_count: usize) -> Vec<FeCase> {
         "sum(BAD) or sum(nonexistent)",
         "sum(nonexistent) > scalar(sum(BAD))",
         "histogram_quantile(scalar(sum(BAD)), sum by (le) (nonexistent))",
+        // Returns the embedded queries in a label.
+        "absent(e @ 300 <= -1e308)",
     ] {
         for range in [None, Some((60_000, 300_000, 60_000))] {
             cases.push(FeCase {

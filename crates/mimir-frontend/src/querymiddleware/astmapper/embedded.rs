@@ -59,7 +59,9 @@ impl JsonCodec {
                 })
                 .collect(),
         };
-        serde_json::to_string(&payload).map_err(|e| e.to_string())
+        serde_json::to_string(&payload)
+            .map(|json| escape_like_go(&json))
+            .map_err(|e| e.to_string())
     }
 
     pub fn decode(encoded: &str) -> Result<Vec<EmbeddedQuery>, String> {
@@ -78,6 +80,20 @@ impl JsonCodec {
         }
         Ok(out)
     }
+}
+
+/// Go's `json.Marshal` also escapes these characters. JSON only has them inside of strings.
+pub(crate) fn escape_like_go(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub static JSON_CODEC: JsonCodec = JsonCodec;
