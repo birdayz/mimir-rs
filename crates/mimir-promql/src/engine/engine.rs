@@ -2686,7 +2686,10 @@ impl Evaluator {
                 self.check_context()?;
                 self.current_samples = temp_num_samples;
                 let (vec, _) = gather_vector(&input, ts, &vec![0; input.len()]);
-                let mut counts: BTreeMap<Vec<u8>, (Labels, u64)> = BTreeMap::new();
+                // A small Go map iterates in insertion order from a random start, so another order
+                // can give a sum that Go never returns.
+                let mut counts: Vec<(Labels, u64)> = Vec::new();
+                let mut count_index: HashMap<Labels, usize> = HashMap::new();
                 for sample in vec {
                     let label_val = if let Some(h) = &sample.h {
                         h.to_string()
@@ -2697,13 +2700,14 @@ impl Evaluator {
                     b.set(&value_label, &label_val);
                     let with_value = b.labels();
                     let metric = generate_grouping_labels(&with_value, a.without, &grouping);
-                    let entry = counts
-                        .entry(metric.as_bytes().to_vec())
-                        .or_insert((metric, 0));
-                    entry.1 += 1;
+                    let i = *count_index.entry(metric).or_insert_with_key(|metric| {
+                        counts.push((metric.clone(), 0));
+                        counts.len() - 1
+                    });
+                    counts[i].1 += 1;
                 }
                 let emitted = counts.len() as i64;
-                for (_, (metric, count)) in counts {
+                for (metric, count) in counts {
                     let h = metric.hash();
                     let idx = *index.entry(h).or_insert_with(|| {
                         result.push(Series::new(metric.clone()));
@@ -4466,37 +4470,7 @@ impl Evaluator {
                         s.metric = drop_metadata_labels(&s.metric);
                     }
                 }
-                let mut merged: Matrix = Vec::with_capacity(mat.len());
-                let mut index: HashMap<u64, usize> = HashMap::new();
-                for mut s in mat.drain(..) {
-                    let h = s.metric.hash();
-                    if let Some(&i) = index.get(&h) {
-                        let existing = &mut merged[i];
-                        if existing
-                            .floats
-                            .iter()
-                            .any(|p| s.floats.iter().any(|q| q.t == p.t))
-                            || existing
-                                .histograms
-                                .iter()
-                                .any(|p| s.histograms.iter().any(|q| q.t == p.t))
-                            || existing
-                                .floats
-                                .iter()
-                                .any(|p| s.histograms.iter().any(|q| q.t == p.t))
-                        {
-                            return Err(duplicate_labelset_error());
-                        }
-                        existing.floats.append(&mut s.floats);
-                        existing.histograms.append(&mut s.histograms);
-                        existing.floats.sort_by_key(|p| p.t);
-                        existing.histograms.sort_by_key(|p| p.t);
-                    } else {
-                        index.insert(h, merged.len());
-                        merged.push(s);
-                    }
-                }
-                Ok(Value::Matrix(merged))
+                Ok(Value::Matrix(merge_series_with_same_labelset(mat)?))
             }
             Value::Vector(mut vec) => {
                 for s in &mut vec {
@@ -5367,9 +5341,7 @@ fn merge_series_with_same_labelset(matrix: Matrix) -> Result<Matrix, EngineError
             let ft = series.floats[fi].t;
             let ht = series.histograms[hi].t;
             if ft == ht {
-                return Err(EngineError::InvalidQuery(
-                    "vector cannot contain metrics with the same labelset".to_string(),
-                ));
+                return Err(duplicate_labelset_error());
             } else if ft < ht {
                 fi += 1;
             } else {

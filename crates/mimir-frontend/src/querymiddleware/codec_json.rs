@@ -9,6 +9,7 @@ use std::fmt;
 use std::hash::Hasher;
 
 use hashbrown::HashTable;
+use mimir_common::go_float;
 use mimir_proto::compat::{compare_label_adapters, LabelAdapter};
 use mimir_proto::cortexpb::{FloatHistogram, FloatSample};
 use mimir_proto::queryrangepb::{
@@ -549,14 +550,14 @@ fn format_float(value: f64) -> String {
         return "NaN".to_string();
     }
     if value != 0.0 && !(1e-6..1e21).contains(&value.abs()) {
-        let scientific = format!("{value:e}");
+        let scientific = go_float::shortest_exp(value);
         if let Some((mantissa, exponent)) = scientific.split_once('e') {
             if let Ok(exponent) = exponent.parse::<i32>() {
                 return format!("{mantissa}e{exponent:+03}");
             }
         }
     }
-    value.to_string()
+    go_float::shortest(value)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2369,14 +2370,14 @@ mod legacy {
             return "NaN".to_string();
         }
         if value != 0.0 && !(1e-6..1e21).contains(&value.abs()) {
-            let scientific = format!("{value:e}");
+            let scientific = mimir_common::go_float::shortest_exp(value);
             if let Some((mantissa, exponent)) = scientific.split_once('e') {
                 if let Ok(exponent) = exponent.parse::<i32>() {
                     return format!("{mantissa}e{exponent:+03}");
                 }
             }
         }
-        value.to_string()
+        mimir_common::go_float::shortest(value)
     }
 
     fn string_field(value: &Map<String, Value>, name: &str) -> String {

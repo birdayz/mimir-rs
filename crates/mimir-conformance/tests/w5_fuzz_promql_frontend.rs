@@ -3940,6 +3940,12 @@ const CLASSIC_REGRESSION_QUERIES: &[&str] = &[
     "topk((time() - 60) * 1e20, g)",
     // Warnings of an instant query whose series only collide once their names are dropped.
     "histogram_quantiles(h, \"q\", -1, -1) or g",
+    // A counter that starts below zero is not extrapolated to zero.
+    "rate((h * (time() - 150))[5m:1m])",
+    "increase((hi * (time() - 150))[5m:1m])",
+    // A histogram series and a float series that collide once their names are dropped.
+    "-(sum by (__name__, job) (h) or on(__name__) sum by (__name__, job) (g))",
+    "-(sum by (__name__, job) (g) or on(__name__) sum by (__name__, job) (h))",
     // Dropping the metric name of a series that has a label without a name.
     "histogram_quantiles(h, \"\", 0.5, 0.9)",
     "-histogram_quantiles(h, \"\", 0.5)",
@@ -3962,6 +3968,33 @@ fn classic_regression_queries_match_go() {
         run_differential_on(&["prometheus"], &label, &series, &queries, &mut tally);
     }
     assert_eq!(3 * queries.len(), tally.cases);
+    assert_no_failures(&tally);
+}
+
+/// A small Go map iterates in insertion order from a random start. All these orders of the groups
+/// give one result here, and the order of their labels gives another one.
+#[test]
+fn map_ordered_groups_keep_the_input_order_like_go() {
+    oracle_bin_ready();
+    let new = |name: &str, i: usize, group: &str, v: f64| {
+        let i = i.to_string();
+        let mut s = GenSeries::new(&[("__name__", name), ("a", &i), ("group", group)]);
+        s.floats = (0..=5).map(|step| (step * 60_000, v.to_bits())).collect();
+        s
+    };
+    let values = [4.0, 12.25, 30.25, 20.25, 6.25, 6.25, 1.0, 2.25, 20.25, 0.0];
+    let mut series: Vec<_> = (0..10).map(|i| new("m", i, "a", values[i])).collect();
+    let groups = ["a", "b", "c", "d", "e", "g", "f", "h"];
+    let values = [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 1.0, 1.0];
+    series.extend((0..8).map(|i| new("n", i, groups[i], values[i])));
+    let queries = regression_cases(&[
+        "stddev(count_values(\"v\", m))",
+        "stddev(topk by (group) (1, n))",
+        "stddev(bottomk by (group) (1, n))",
+    ]);
+    let mut tally = Tally::default();
+    run_differential("map-ordered-groups", &series, &queries, &mut tally);
+    assert_eq!(queries.len(), tally.cases);
     assert_no_failures(&tally);
 }
 
@@ -5484,6 +5517,57 @@ fn fuzz_frontend_sharded_split_cached_equals_unsharded_seed_a() {
 fn fuzz_frontend_sharded_split_cached_equals_unsharded_seed_b() {
     fe_run("fe_b", 0xFE02, 60);
 }
+#[test]
+fn fuzz_frontend_float_text_vs_go() {
+    oracle_bin_ready();
+    let mut rng = Rng::new(0xF10A8);
+    // Few significant bits: many of these lie exactly between two shortest decimals.
+    let values: Vec<f64> = (0..20_000)
+        .map(|i| {
+            let bits = match i % 3 {
+                0 => rng.next_u64() >> 11,
+                1 => rng.next_u64() >> rng.range(40, 63),
+                _ => 1,
+            };
+            bits as f64 * 2f64.powi(rng.range(-90, 40) as i32)
+        })
+        .collect();
+    for values in values.chunks(1000) {
+        let mut s = GenSeries::new(&[("__name__", "m")]);
+        s.floats = (0..)
+            .zip(values)
+            .map(|(i, v)| (i * 1000, v.to_bits()))
+            .collect();
+        let series = Arc::new(vec![s]);
+        let request = fe_request(
+            &FeCase {
+                expr: "m".into(),
+                range: Some((0, 999_000, 1000)),
+                instant_t: 0,
+                no_store: true,
+                exact: true,
+            },
+            None,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (rt, _) = fe_tripperware(false, series.clone(), calls, None);
+        let rust = fe_normalise(&fe_do(&rt, &request));
+        let go = fe_go_outcomes(&series, &[fe_oracle_request(&request)], false).remove(0);
+        let points = |r: &Json| r["body"]["data"]["result"][0]["values"].clone();
+        let (rust_points, go_points) = (points(&rust), points(&go));
+        assert_eq!(Some(1000), go_points.as_array().map(Vec::len), "{go}");
+        let differs: Vec<_> = rust_points
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(go_points.as_array().unwrap())
+            .filter(|(rust, go)| rust != go)
+            .collect();
+        assert!(differs.is_empty(), "rust, go: {differs:?}");
+        assert_eq!(rust, go);
+    }
+}
+
 #[test]
 fn fuzz_frontend_exploratory_sweep() {
     let n: u64 = std::env::var("W5_FE_SWEEP")
