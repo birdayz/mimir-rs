@@ -1805,12 +1805,18 @@ pub fn append_openmetrics_float(dst: &mut Vec<u8>, f: f64) {
 /// and github.com/grafana/regexp/syntax.
 pub mod prom_regexp {
     use std::collections::{BTreeMap, VecDeque};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
 
     use parking_lot::Mutex;
 
     use hashbrown::HashSet;
+    use memchr::memmem;
     use regex::{Regex, RegexBuilder};
+    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+    use smallvec::SmallVec;
+
+    use mimir_common::gosort;
 
     use crate::go_regexp_syntax;
     use crate::matcher::MatcherError;
@@ -1818,6 +1824,7 @@ pub mod prom_regexp {
     pub const MAX_SET_MATCHES: usize = 256;
     pub const MIN_EQUAL_MULTI_STRING_MATCHER_MAP_THRESHOLD: usize = 16;
     pub const FAST_REGEX_MATCHER_CACHE_MAX_SIZE_BYTES: usize = 1024 * 1024 * 1024;
+    pub const FAST_REGEX_MATCHER_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
     pub const FLAG_FOLD_CASE: u16 = 1 << 0;
     pub const FLAG_NON_GREEDY: u16 = 1 << 1;
@@ -2027,7 +2034,20 @@ pub mod prom_regexp {
             '\u{017f}' => 'S',
             'a'..='z' => ((r as u8) - b'a' + b'A') as char,
             'A'..='Z' => ((r as u8) - b'A' + b'a') as char,
-            _ => r,
+            _ if r.is_ascii() => r,
+            _ => {
+                if let Some(other) = crate::go_unicode_17::fold(r) {
+                    return other;
+                }
+                let mut orbit = ClassUnicode::new([ClassUnicodeRange::new(r, r)]);
+                orbit.case_fold_simple();
+                let next = |c: &ClassUnicodeRange| c.end() > r;
+                match orbit.ranges().iter().find(|c| next(c)) {
+                    Some(c) if c.start() > r => c.start(),
+                    Some(_) => char::from_u32(r as u32 + 1).unwrap_or(r),
+                    None => orbit.ranges()[0].start(),
+                }
+            }
         }
     }
 
@@ -2194,7 +2214,7 @@ pub mod prom_regexp {
             sub.remove(0);
             return collapse_concat(sub, re.flags);
         }
-        SyntaxRegexp::new(SyntaxOp::EmptyMatch, re.flags)
+        SyntaxRegexp::new(SyntaxOp::EmptyMatch, 0)
     }
 
     fn factor_alternates(sub_in: Vec<SyntaxRegexp>, flags: u16) -> SyntaxRegexp {
@@ -2221,15 +2241,12 @@ pub mod prom_regexp {
                     si.is_some() && fi == f0
                 });
             if ok_to_sort {
-                sub.sort_by(|a, b| {
-                    let (Some(la), _) = leading_string(a) else {
-                        return std::cmp::Ordering::Equal;
-                    };
-                    let (Some(lb), _) = leading_string(b) else {
-                        return std::cmp::Ordering::Equal;
-                    };
+                // Not a total order ("a" equals both "ab" and "ac"), on which `slice::sort_by` panics.
+                gosort::stable_sort_by(&mut sub, |a, b| {
+                    let (la, lb) = (leading_string(a).0, leading_string(b).0);
+                    let (la, lb) = (la.unwrap_or_default(), lb.unwrap_or_default());
                     let pref = la.len().min(lb.len());
-                    la[..pref].cmp(&lb[..pref])
+                    la[..pref] < lb[..pref]
                 });
             }
         }
@@ -2375,6 +2392,9 @@ pub mod prom_regexp {
             }
             out3.push(item);
         }
+
+        // Round 4: collapse runs of empty matches.
+        out3.dedup_by(|b, a| a.op == SyntaxOp::EmptyMatch && b.op == SyntaxOp::EmptyMatch);
 
         if out3.len() == 1 {
             out3.into_iter()
@@ -2781,9 +2801,9 @@ pub mod prom_regexp {
                             Some(e) => (&pattern[start..e], e + 2),
                             None => (&pattern[start..], len),
                         };
-                        if body.is_empty() {
-                            frame.push_node(SyntaxRegexp::new(SyntaxOp::EmptyMatch, flags));
-                        } else {
+                        // Go pushes nothing for an empty \Q\E, so a quantifier after it applies to
+                        // the previous item.
+                        if !body.is_empty() {
                             let mut lit = SyntaxRegexp::new(SyntaxOp::Literal, flags);
                             for ch in body.chars() {
                                 lit.runes.push(if (flags & FLAG_FOLD_CASE) != 0 {
@@ -2924,17 +2944,15 @@ pub mod prom_regexp {
                     .extend_from_slice(&['\t', '\n', '\x0c', '\r', ' ', ' ']);
                 (cc, next_pos)
             }
-            'w' => {
+            'w' | 'W' => {
                 let mut cc = SyntaxRegexp::new(SyntaxOp::CharClass, flags);
+                cc.negated = next_ch == 'W';
                 cc.runes
                     .extend_from_slice(&['0', '9', 'A', 'Z', '_', '_', 'a', 'z']);
-                (cc, next_pos)
-            }
-            'W' => {
-                let mut cc = SyntaxRegexp::new(SyntaxOp::CharClass, flags);
-                cc.negated = true;
-                cc.runes
-                    .extend_from_slice(&['0', '9', 'A', 'Z', '_', '_', 'a', 'z']);
+                if (flags & FLAG_FOLD_CASE) != 0 {
+                    cc.runes
+                        .extend_from_slice(&['\u{17f}', '\u{17f}', '\u{212a}', '\u{212a}']);
+                }
                 (cc, next_pos)
             }
             'n' => lit_char('\n', flags, next_pos),
@@ -3374,7 +3392,8 @@ pub mod prom_regexp {
         EqualMultiMap {
             values: HashSet<String>,
             lengths_mask: u64,
-            prefixes: BTreeMap<String, Vec<StringMatcher>>,
+            /// Keyed by the first `min_prefix_len` bytes, ASCII-lowercased if case-insensitive.
+            prefixes: BTreeMap<Vec<u8>, Vec<StringMatcher>>,
             min_prefix_len: usize,
             case_sensitive: bool,
         },
@@ -3473,20 +3492,19 @@ pub mod prom_regexp {
                         }
                     }
                     if *min_prefix_len > 0 && b.len() >= *min_prefix_len {
-                        if let Ok(s) = std::str::from_utf8(b) {
-                            if s.is_char_boundary(*min_prefix_len) {
-                                let pref = if *case_sensitive {
-                                    s[..*min_prefix_len].to_string()
-                                } else {
-                                    to_normalised_lower(&s[..*min_prefix_len])
-                                };
-                                if let Some(list) = prefixes.get(&pref) {
-                                    if list.iter().any(|m| m.matches_bytes(b)) {
-                                        return true;
-                                    }
-                                }
-                            }
+                        let head = &b[..*min_prefix_len];
+                        let any = |list: &Vec<Self>| list.iter().any(|m| m.matches_bytes(b));
+                        if *case_sensitive {
+                            return prefixes.get(head).is_some_and(any);
                         }
+                        if head.is_ascii() {
+                            let key: SmallVec<[u8; 32]> =
+                                head.iter().map(u8::to_ascii_lowercase).collect();
+                            return prefixes.get(key.as_slice()).is_some_and(any);
+                        }
+                        // Case variants of a non-ASCII rune can differ in length, so no key of
+                        // `min_prefix_len` bytes selects the candidates.
+                        return prefixes.values().any(any);
                     }
                     false
                 }
@@ -3606,9 +3624,9 @@ pub mod prom_regexp {
                         "addPrefix called with a prefix whose case sensitivity is different than the expected one"
                     );
                     let key = if !*case_sensitive {
-                        prefix[..*min_prefix_len].to_ascii_lowercase()
+                        prefix.as_bytes()[..*min_prefix_len].to_ascii_lowercase()
                     } else {
-                        prefix[..*min_prefix_len].to_string()
+                        prefix.as_bytes()[..*min_prefix_len].to_vec()
                     };
                     prefixes.entry(key).or_default().push(matcher);
                 }
@@ -3633,10 +3651,7 @@ pub mod prom_regexp {
     }
 
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        if needle.is_empty() {
-            return Some(0);
-        }
-        haystack.windows(needle.len()).position(|w| w == needle)
+        memmem::find(haystack, needle)
     }
 
     #[inline]
@@ -3741,15 +3756,19 @@ pub mod prom_regexp {
         s.to_string()
     }
 
+    /// Equal for two strings exactly if they are equal under simple case folding. Go lowercases the
+    /// NFKD form instead, which tells `\u{3c2}` from `\u{3c3}` although its regexps do not.
     fn to_normalised_lower_unicode(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for ch in s.chars() {
             match ch {
-                '\u{017f}' => out.push('s'),
-                '\u{212a}' => out.push('k'),
+                c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
                 c => {
-                    for lc in c.to_lowercase() {
-                        out.push(lc);
+                    let min = min_fold_rune(c);
+                    let mut lower = min.to_lowercase();
+                    match (lower.next(), lower.next()) {
+                        (Some(l), None) if rune_fold_equal(min, l) => out.push(l),
+                        _ => out.push(min),
                     }
                 }
             }
@@ -4469,20 +4488,34 @@ pub mod prom_regexp {
         pub prefix: String,
         pub suffix: String,
         pub contains: Vec<String>,
+        contains_finders: Vec<memmem::Finder<'static>>,
         pub case_insensitive_prefix: bool,
         pub parsed_re: Option<SyntaxRegexp>,
     }
 
     impl FastRegexMatcher {
         pub fn new(v: &str) -> Result<Self, MatcherError> {
+            Self::cached(v).map(|m| (*m).clone())
+        }
+
+        /// Matcher for `v` from the process-wide cache, compiling it on a miss.
+        pub fn cached(v: &str) -> Result<Arc<Self>, MatcherError> {
             let cache = global_cache();
-            if let Some(hit) = cache.lock().get(v) {
+            if let Some(hit) = cache.lock().get_shared(v) {
                 return Ok(hit);
             }
-            let matcher = Self::new_without_cache(v)?;
+            let matcher = Arc::new(Self::new_without_cache(v)?);
             let cost = matcher.estimated_size_bytes();
-            cache.lock().set(v.to_string(), matcher.clone(), cost);
+            cache
+                .lock()
+                .set_shared(v.to_string(), Arc::clone(&matcher), cost);
             Ok(matcher)
+        }
+
+        /// Copy of the compiled regex with its own scratch pool, so matchers sharing one cached
+        /// entry do not contend on it.
+        pub(crate) fn clone_regex(&self) -> Option<Regex> {
+            self.re.clone()
         }
 
         pub fn new_without_cache(v: &str) -> Result<Self, MatcherError> {
@@ -4495,6 +4528,7 @@ pub mod prom_regexp {
                     prefix: String::new(),
                     suffix: String::new(),
                     contains: Vec::new(),
+                    contains_finders: Vec::new(),
                     case_insensitive_prefix: false,
                     parsed_re: None,
                 });
@@ -4556,6 +4590,10 @@ pub mod prom_regexp {
                 string_matcher,
                 prefix,
                 suffix,
+                contains_finders: contains
+                    .iter()
+                    .map(|c| memmem::Finder::new(c).into_owned())
+                    .collect(),
                 contains,
                 case_insensitive_prefix,
                 parsed_re: Some(parsed),
@@ -4563,6 +4601,11 @@ pub mod prom_regexp {
         }
 
         pub fn is_match(&self, s: &str) -> bool {
+            self.is_match_with(self.re.as_ref(), s)
+        }
+
+        /// [`Self::is_match`] running `re` (see [`Self::clone_regex`]) where the regex is needed.
+        pub(crate) fn is_match_with(&self, re: Option<&Regex>, s: &str) -> bool {
             if let Some(ref set) = self.set_matches {
                 if set.len() == 1 {
                     return s == set[0];
@@ -4577,7 +4620,7 @@ pub mod prom_regexp {
                 if !has_prefix_case_insensitive(s, &self.prefix) {
                     return false;
                 }
-                return self.re.as_ref().is_some_and(|r| r.is_match(s));
+                return re.is_some_and(|r| r.is_match(s));
             }
             if !self.prefix.is_empty() && !s.starts_with(&self.prefix) {
                 return false;
@@ -4585,16 +4628,17 @@ pub mod prom_regexp {
             if !self.suffix.is_empty() && !s.ends_with(&self.suffix) {
                 return false;
             }
-            if !self.contains.is_empty() {
-                let refs: Vec<&str> = self.contains.iter().map(String::as_str).collect();
-                if !contains_in_order(s, &refs) {
-                    return false;
+            let mut rest = s.as_bytes();
+            for finder in &self.contains_finders {
+                match finder.find(rest) {
+                    Some(at) => rest = &rest[at + finder.needle().len()..],
+                    None => return false,
                 }
             }
             if let Some(ref sm) = self.string_matcher {
                 return sm.matches(s);
             }
-            self.re.as_ref().is_some_and(|r| r.is_match(s))
+            re.is_some_and(|r| r.is_match(s))
         }
 
         #[inline]
@@ -4636,9 +4680,15 @@ pub mod prom_regexp {
             if let Some(ref pr) = self.parsed_re {
                 bytes += estimate_syntax_size(pr);
             }
+            if self.re.is_some() {
+                bytes += COMPILED_REGEX_COST_BYTES;
+            }
             bytes
         }
     }
+
+    /// Assumed size of a compiled `Regex`, which does not expose its memory usage.
+    const COMPILED_REGEX_COST_BYTES: usize = 64 * 1024;
 
     fn estimate_sm_size(sm: &StringMatcher) -> usize {
         match sm {
@@ -4680,10 +4730,18 @@ pub mod prom_regexp {
         64 + re.runes.capacity() * 4 + re.sub.iter().map(estimate_syntax_size).sum::<usize>()
     }
 
+    struct CacheEntry {
+        matcher: Arc<FastRegexMatcher>,
+        cost: usize,
+        expires: Instant,
+    }
+
+    /// Bounded by size, and by age like Go's `fastRegexMatcherCache.SetWithTTL`.
     pub struct FastRegexMatcherCache {
         max_bytes: usize,
         cur_bytes: usize,
-        entries: std::collections::HashMap<String, (FastRegexMatcher, usize)>,
+        entries: std::collections::HashMap<String, CacheEntry>,
+        /// Keys in insertion order, which is also their expiry order.
         order: VecDeque<String>,
     }
 
@@ -4704,7 +4762,12 @@ pub mod prom_regexp {
         }
 
         pub fn get(&self, key: &str) -> Option<FastRegexMatcher> {
-            self.entries.get(key).map(|(m, _)| m.clone())
+            self.entries.get(key).map(|e| (*e.matcher).clone())
+        }
+
+        fn get_shared(&mut self, key: &str) -> Option<Arc<FastRegexMatcher>> {
+            self.evict_expired(Instant::now());
+            self.entries.get(key).map(|e| Arc::clone(&e.matcher))
         }
 
         pub fn contains(&self, key: &str) -> bool {
@@ -4712,24 +4775,51 @@ pub mod prom_regexp {
         }
 
         pub fn set(&mut self, key: String, val: FastRegexMatcher, cost: usize) {
+            self.set_shared(key, Arc::new(val), cost);
+        }
+
+        fn set_shared(&mut self, key: String, matcher: Arc<FastRegexMatcher>, cost: usize) {
+            let now = Instant::now();
+            self.evict_expired(now);
             if cost > self.max_bytes {
                 return;
             }
-            if let Some((_, old_cost)) = self.entries.remove(&key) {
-                self.cur_bytes = self.cur_bytes.saturating_sub(old_cost);
+            if let Some(old) = self.entries.remove(&key) {
+                self.cur_bytes = self.cur_bytes.saturating_sub(old.cost);
                 self.order.retain(|k| k != &key);
             }
-            while self.cur_bytes + cost > self.max_bytes {
-                let Some(evict_key) = self.order.pop_front() else {
-                    break;
-                };
-                if let Some((_, ec)) = self.entries.remove(&evict_key) {
-                    self.cur_bytes = self.cur_bytes.saturating_sub(ec);
-                }
-            }
+            while self.cur_bytes + cost > self.max_bytes && self.evict_oldest() {}
             self.cur_bytes += cost;
             self.order.push_back(key.clone());
-            self.entries.insert(key, (val, cost));
+            self.entries.insert(
+                key,
+                CacheEntry {
+                    matcher,
+                    cost,
+                    expires: now + FAST_REGEX_MATCHER_CACHE_TTL,
+                },
+            );
+        }
+
+        fn evict_expired(&mut self, now: Instant) {
+            while self
+                .order
+                .front()
+                .and_then(|k| self.entries.get(k))
+                .is_some_and(|e| e.expires <= now)
+            {
+                self.evict_oldest();
+            }
+        }
+
+        fn evict_oldest(&mut self) -> bool {
+            let Some(key) = self.order.pop_front() else {
+                return false;
+            };
+            if let Some(e) = self.entries.remove(&key) {
+                self.cur_bytes = self.cur_bytes.saturating_sub(e.cost);
+            }
+            true
         }
 
         pub fn set_max_bytes(&mut self, max_bytes: usize) {
@@ -4745,6 +4835,50 @@ pub mod prom_regexp {
                 FAST_REGEX_MATCHER_CACHE_MAX_SIZE_BYTES,
             ))
         })
+    }
+
+    #[cfg(test)]
+    mod cache_tests {
+        use super::*;
+
+        #[test]
+        fn cache_evicts_expired_entries_and_keeps_byte_accounting() {
+            let mut c = FastRegexMatcherCache::new(1 << 20);
+            let m = |v| Arc::new(FastRegexMatcher::new_without_cache(v).unwrap());
+            c.set_shared("a.+".into(), m("a.+"), 100);
+            c.set_shared("b.+".into(), m("b.+"), 50);
+            let now = Instant::now();
+            c.evict_expired(now);
+            assert_eq!((c.entries.len(), c.cur_bytes), (2, 150));
+
+            c.set_shared("a.+".into(), m("a.+"), 70);
+            assert_eq!(c.order, ["b.+", "a.+"]);
+            c.evict_expired(now + FAST_REGEX_MATCHER_CACHE_TTL + Duration::from_secs(60));
+            assert_eq!((c.entries.len(), c.order.len(), c.cur_bytes), (0, 0, 0));
+            assert!(c.get_shared("a.+").is_none());
+        }
+
+        #[test]
+        fn simple_fold_orbits_match_go_unicode_simple_fold() {
+            for (from, orbit) in [
+                ('a', "aA"),
+                ('k', "k\u{212a}K"),
+                ('\u{e9}', "\u{e9}\u{c9}"),
+                ('\u{b5}', "\u{b5}\u{39c}\u{3bc}"),
+                ('\u{3c3}', "\u{3c3}\u{3a3}\u{3c2}"),
+                ('\u{1c4}', "\u{1c4}\u{1c5}\u{1c6}"),
+                ('1', "1"),
+                ('\u{4e2d}', "\u{4e2d}"),
+            ] {
+                let mut got = String::from(from);
+                let mut cur = simple_fold_next(from);
+                while cur != from {
+                    got.push(cur);
+                    cur = simple_fold_next(cur);
+                }
+                assert_eq!(got, orbit);
+            }
+        }
     }
 }
 

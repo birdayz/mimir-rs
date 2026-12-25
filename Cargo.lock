@@ -2743,6 +2743,7 @@ dependencies = [
  "criterion",
  "hashbrown 0.15.5",
  "libc",
+ "memchr",
  "memmap2",
  "mimir-common",
  "mimir-proto",

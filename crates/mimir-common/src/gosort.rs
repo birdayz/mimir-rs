@@ -47,6 +47,79 @@ enum SortedHint {
 }
 
 /// `bits.Len(uint(x))`.
+/// Go `slices.SortStableFunc` / `sort.SliceStable`. Unlike `slice::sort_by` it accepts a `less` that is
+/// not a strict weak ordering, and then yields the same order as Go.
+pub fn stable_sort_by<T>(data: &mut [T], less: impl Fn(&T, &T) -> bool) {
+    let n = data.len();
+    let mut block = 20;
+    for chunk in data.chunks_mut(block) {
+        for i in 1..chunk.len() {
+            let mut j = i;
+            while j > 0 && less(&chunk[j], &chunk[j - 1]) {
+                chunk.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+    while block < n {
+        for a in (0..n - block).step_by(2 * block) {
+            sym_merge(data, a, a + block, n.min(a + 2 * block), &less);
+        }
+        block *= 2;
+    }
+}
+
+fn sym_merge<T>(data: &mut [T], a: usize, m: usize, b: usize, less: &impl Fn(&T, &T) -> bool) {
+    if m - a == 1 {
+        let (mut i, mut j) = (m, b);
+        while i < j {
+            let h = (i + j) / 2;
+            if less(&data[h], &data[a]) {
+                i = h + 1;
+            } else {
+                j = h;
+            }
+        }
+        data[a..i].rotate_left(1);
+        return;
+    }
+    if b - m == 1 {
+        let (mut i, mut j) = (a, m);
+        while i < j {
+            let h = (i + j) / 2;
+            if less(&data[m], &data[h]) {
+                j = h;
+            } else {
+                i = h + 1;
+            }
+        }
+        data[i..=m].rotate_right(1);
+        return;
+    }
+    let mid = (a + b) / 2;
+    let n = mid + m;
+    let (mut start, mut r) = if m > mid { (n - b, mid) } else { (a, m) };
+    let p = n - 1;
+    while start < r {
+        let c = (start + r) / 2;
+        if less(&data[p - c], &data[c]) {
+            r = c;
+        } else {
+            start = c + 1;
+        }
+    }
+    let end = n - start;
+    if start < m && m < end {
+        data[start..end].rotate_left(m - start);
+    }
+    if a < start && start < mid {
+        sym_merge(data, a, start, mid, less);
+    }
+    if mid < end && end < b {
+        sym_merge(data, mid, end, b, less);
+    }
+}
+
 fn bits_len(x: usize) -> usize {
     (usize::BITS - x.leading_zeros()) as usize
 }
@@ -405,6 +478,39 @@ mod tests {
     }
 
     /// Insertion sort (n <= 12) is stable, like Go.
+    #[test]
+    fn stable_sort_is_stable_and_accepts_inconsistent_orders() {
+        let mut x = 1u64;
+        let mut next = |n: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % n
+        };
+        for len in (0..130).chain([500, 1000]) {
+            let input: Vec<(u64, usize)> = (0..len).map(|i| (next(12), i)).collect();
+            let mut want = input.clone();
+            want.sort_by_key(|v| v.0);
+            let mut got = input.clone();
+            stable_sort_by(&mut got, |a, b| a.0 < b.0);
+            assert_eq!(got, want);
+
+            let mut words: Vec<String> = (0..len)
+                .map(|_| {
+                    (0..1 + next(3))
+                        .map(|_| if next(2) == 0 { 'a' } else { 'b' })
+                        .collect()
+                })
+                .collect();
+            let mut before = words.clone();
+            stable_sort_by(&mut words, |a, b| {
+                let n = a.len().min(b.len());
+                a[..n] < b[..n]
+            });
+            words.sort();
+            before.sort();
+            assert_eq!(words, before);
+        }
+    }
+
     #[test]
     fn small_inputs_are_stable() {
         let mut v: Vec<(u8, usize)> = vec![(1, 0), (0, 1), (1, 2), (0, 3), (1, 4), (0, 5)];

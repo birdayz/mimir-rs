@@ -37,6 +37,8 @@
 
 use std::fmt;
 
+use crate::go_unicode_17;
+
 /// A Go `*syntax.Error`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoSyntaxError {
@@ -536,6 +538,10 @@ struct Frame {
     alt_max_height: u32,
     /// Repetition and capture nodes alive inside this group ([`Limits::live_ops`]).
     ops: u64,
+    /// Offset in the translated pattern where this group starts.
+    group_start: usize,
+    /// The topmost item in the translated pattern.
+    emitted: Emitted,
 }
 
 impl Frame {
@@ -727,10 +733,15 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
     let mut pos = 0;
     while pos < len {
         let mut repeat: Option<usize> = None;
+        let out_start = out.len();
         match b[pos] {
             b'(' => {
                 if len - pos >= 2 && b[pos + 1] == b'?' {
+                    let depth = frames.len();
                     let next = parse_perl_flags(s, pos, &mut frames, &mut out)?;
+                    if frames.len() > depth {
+                        top(&mut frames).group_start = out_start;
+                    }
                     if top(&mut frames).fold_case {
                         has_case_insensitive = true;
                     }
@@ -740,6 +751,7 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                     frames.push(Frame {
                         fold_case: parent_fold,
                         is_capturing: true,
+                        group_start: out_start,
                         ..Frame::default()
                     });
                     out.push('(');
@@ -762,11 +774,13 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                 parent.ops = parent.ops.saturating_add(popped.ops);
                 parent.push_other(s, threshold, group, &mut lim, 0)?;
                 out.push(')');
+                parent.emitted.set(popped.group_start, out.len());
                 pos += 1;
             }
             b'^' | b'$' | b'.' => {
                 top(&mut frames).push_other(s, 0, Node::LEAF, &mut lim, 0)?;
                 out.push(b[pos] as char);
+                top(&mut frames).emitted.set(out_start, out.len());
                 pos += 1;
             }
             b'[' => {
@@ -777,6 +791,7 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                 let (next_pos, class_runes) = parse_class_into(s, pos, fold_case, &mut out)?;
                 pos = next_pos;
                 top(&mut frames).push_other(s, 0, Node::LEAF, &mut lim, class_runes)?;
+                top(&mut frames).emitted.set(out_start, out.len());
             }
             b'*' | b'+' | b'?' => {
                 let before = pos;
@@ -786,7 +801,7 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                     _ => RepeatKind::Quest,
                 };
                 pos = apply_repeat(s, &mut frames, op, before, pos + 1, last_repeat, &mut lim)?;
-                out.push_str(&s[before..pos]);
+                top(&mut frames).emitted.repeat(&mut out, &s[before..pos]);
                 repeat = Some(before);
             }
             b'{' => {
@@ -797,6 +812,7 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                         let fold = top(&mut frames).fold_case;
                         top(&mut frames).push_literal_run(s, 1, fold, &mut lim)?;
                         out.push_str(r"\{");
+                        top(&mut frames).emitted.set(out_start, out.len());
                         pos += 1;
                     }
                     Some((min, max, after)) => {
@@ -812,7 +828,7 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                             last_repeat,
                             &mut lim,
                         )?;
-                        out.push_str(&s[before..pos]);
+                        top(&mut frames).emitted.repeat(&mut out, &s[before..pos]);
                         repeat = Some(before);
                     }
                 }
@@ -824,6 +840,9 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                 if fold && used_lit {
                     has_case_insensitive = true;
                 }
+                if out.len() > out_start && b.get(pos + 1) != Some(&b'Q') {
+                    top(&mut frames).emitted.set(out_start, out.len());
+                }
                 pos = next;
             }
             _ => {
@@ -833,7 +852,13 @@ pub fn translate_to_rust(s: &str) -> Result<TranslatedRegex, GoSyntaxError> {
                 if fold && ch_str.chars().any(char::is_alphabetic) {
                     has_case_insensitive = true;
                 }
-                out.push_str(ch_str);
+                match ch_str.chars().next() {
+                    Some(c) if fold && go_unicode_17::fold(c).is_some() => {
+                        push_outside_char(&mut out, c, fold);
+                    }
+                    _ => out.push_str(ch_str),
+                }
+                top(&mut frames).emitted.set(out_start, out.len());
                 pos += clen;
                 top(&mut frames).push_literal_run(s, 1, fold, &mut lim)?;
             }
@@ -863,6 +888,38 @@ fn next_char_len(s: &str, pos: usize) -> usize {
 
 fn is_alnum(c: char) -> bool {
     c.is_ascii_alphanumeric()
+}
+
+/// Position in the translated pattern of the item a following repetition applies to.
+///
+/// Go applies it to the last item on the parse stack, even if a flag group or an empty `\Q\E`,
+/// which push nothing, is in between: `a(?i)*` is `a*`, and `a+\Q\E?` is `(?:a+)?`, not `a+?`.
+#[derive(Clone, Copy, Default)]
+struct Emitted {
+    start: usize,
+    end: usize,
+    repeated: bool,
+}
+
+impl Emitted {
+    fn set(&mut self, start: usize, end: usize) {
+        *self = Self {
+            start,
+            end,
+            repeated: false,
+        };
+    }
+
+    fn repeat(&mut self, out: &mut String, op: &str) {
+        if self.repeated {
+            out.insert(self.end, ')');
+            out.insert_str(self.start, "(?:");
+            self.end += "(?:)".len();
+        }
+        out.insert_str(self.end, op);
+        self.end += op.len();
+        self.repeated = true;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1124,13 +1181,6 @@ fn parse_perl_flags(
                     }
                     out.push(c);
                 }
-                // In Go regexp/syntax a standalone flag directive `(?i)` / `(?)` produces an
-                // `OpEmptyMatch` node, so a following quantifier (`(?i)*`, `(?i){2}`) is valid.
-                // Rust `regex` rejects quantifiers directly after `(?i)`, so emit `(?:)` after
-                // standalone flag directives.
-                if c == ')' {
-                    out.push_str("(?:)");
-                }
                 return Ok(i);
             }
             _ => break,
@@ -1147,22 +1197,28 @@ fn is_regex_meta(c: char) -> bool {
     )
 }
 
-fn push_outside_char(out: &mut String, c: char) {
+fn push_outside_char(out: &mut String, c: char, fold: bool) {
+    if fold {
+        if let Some(other) = go_unicode_17::fold(c) {
+            out.extend(['[', c, other, ']']);
+            return;
+        }
+    }
     if is_regex_meta(c) {
         out.push('\\');
     }
     out.push(c);
 }
 
-fn push_outside_rune(out: &mut String, r: i64) {
+fn push_outside_rune(out: &mut String, r: i64, fold: bool) {
     if (0xD800..=0xDFFF).contains(&r) {
         // Surrogates cannot appear in valid UTF-8 strings.
         out.push_str(r"[^\x{0}-\x{10FFFF}]");
         return;
     }
     if let Some(c) = u32::try_from(r).ok().and_then(char::from_u32) {
-        if (0x20..=0x7E).contains(&r) {
-            push_outside_char(out, c);
+        if (0x20..=0x7E).contains(&r) || (fold && go_unicode_17::fold(c).is_some()) {
+            push_outside_char(out, c, fold);
             return;
         }
     }
@@ -1270,7 +1326,9 @@ fn parse_top_level_escape_into(
                     let cnt = lit.chars().count() as u64;
                     top(frames).push_literal_run(s, cnt, fold, lim)?;
                     for c in lit.chars() {
-                        push_outside_char(out, c);
+                        let start = out.len();
+                        push_outside_char(out, c, fold);
+                        top(frames).emitted.set(start, out.len());
                     }
                     return Ok((end, true));
                 }
@@ -1282,7 +1340,8 @@ fn parse_top_level_escape_into(
     if let Some((end, negated, name)) = parse_unicode_class(s, pos)? {
         let est = unicode_class_rune_estimate(name);
         top(frames).push_other(s, 0, Node::LEAF, lim, est)?;
-        push_unicode_class_outside(out, &s[pos..end], negated, name);
+        let fold = top(frames).fold_case;
+        push_unicode_class_outside(out, negated, name, fold);
         return Ok((end, true));
     }
     if let Some(end) = parse_perl_class_escape(s, pos) {
@@ -1303,7 +1362,7 @@ fn parse_top_level_escape_into(
     let (r, end) = parse_escape(s, pos)?;
     let fold = top(frames).fold_case;
     top(frames).push_literal_run(s, 1, fold, lim)?;
-    push_outside_rune(out, r);
+    push_outside_rune(out, r, fold);
     Ok((end, true))
 }
 
@@ -1433,63 +1492,62 @@ fn parse_unicode_class(s: &str, pos: usize) -> Result<Option<(usize, bool, &str)
     Ok(Some((t, negated, name)))
 }
 
-fn unicode_17_script_ranges(name: &str) -> Option<&'static str> {
-    match name {
-        "Beria_Erfe" => Some(r"\x{16EA0}-\x{16EB8}\x{16EBB}-\x{16ED3}"),
-        "Sidetic" => Some(r"\x{10940}-\x{10959}"),
-        "Tai_Yo" => Some(r"\x{1E6C0}-\x{1E6DE}\x{1E6E0}-\x{1E6F5}\x{1E6FE}-\x{1E6FF}"),
-        "Tolong_Siki" => Some(r"\x{11DB0}-\x{11DDB}\x{11DE0}-\x{11DE9}"),
-        _ => None,
+fn push_unicode_17_folds(out: &mut String, lo: i64, hi: i64) {
+    if let (Ok(lo), Ok(hi)) = (u32::try_from(lo), u32::try_from(hi)) {
+        for (lo, hi) in go_unicode_17::fold_ranges(lo, hi) {
+            push_class_range_no_surrogates(out, lo.into(), hi.into());
+        }
     }
 }
 
-fn push_unicode_class_outside(out: &mut String, _orig: &str, negated: bool, name: &str) {
-    if name == "Cs" {
-        if negated {
-            out.push_str(r"[\x{0}-\x{10FFFF}]");
-        } else {
-            out.push_str(r"[^\x{0}-\x{10FFFF}]");
-        }
-        return;
-    }
-    if let Some(ranges) = unicode_17_script_ranges(name) {
-        out.push('[');
-        if negated {
-            out.push('^');
-        }
-        out.push_str(ranges);
+fn push_unicode_class_outside(out: &mut String, negated: bool, name: &str, fold: bool) {
+    let start = out.len();
+    out.push('[');
+    if push_unicode_class_in_class(out, negated, name, fold) {
         out.push(']');
-        return;
+    } else {
+        out.truncate(start);
+        out.push_str(r"[^\x{0}-\x{10FFFF}]");
     }
-    // Normalize Go `\p{^Name}` / `\P{^Name}` into Rust `\P{Name}` / `\p{Name}`.
-    out.push_str(if negated { r"\P{" } else { r"\p{" });
-    out.push_str(name);
-    out.push('}');
 }
 
-fn push_unicode_class_in_class(out: &mut String, _orig: &str, negated: bool, name: &str) -> bool {
+/// Returns false if the class matches nothing, which has no syntax inside a class.
+fn push_unicode_class_in_class(out: &mut String, negated: bool, name: &str, fold: bool) -> bool {
     if name == "Cs" {
         if negated {
             out.push_str(r"\x{0}-\x{10FFFF}");
-            return true;
         }
-        return false;
+        return negated;
     }
-    if let Some(ranges) = unicode_17_script_ranges(name) {
-        if negated {
-            out.push('[');
-            out.push('^');
-            out.push_str(ranges);
-            out.push(']');
-        } else {
-            out.push_str(ranges);
-        }
+    // The other case of these is of the other category.
+    let fold = fold && matches!(name, "Lu" | "Ll");
+    let missing = go_unicode_17::class(name);
+    if missing.is_none() && !fold {
+        out.push_str(if negated { r"\P{" } else { r"\p{" });
+        out.push_str(name);
+        out.push('}');
         return true;
     }
-    // Normalize Go `\p{^Name}` / `\P{^Name}` into Rust `\P{Name}` / `\p{Name}`.
-    out.push_str(if negated { r"\P{" } else { r"\p{" });
-    out.push_str(name);
-    out.push('}');
+    let (added, removed) = missing.unwrap_or(("", Some("")));
+    out.push_str(if negated { "[^" } else { "[" });
+    if removed.is_some() {
+        out.push_str(r"[\p{");
+        out.push_str(name);
+        out.push('}');
+    } else {
+        out.push('[');
+    }
+    out.push_str(added);
+    if fold {
+        push_unicode_17_folds(out, 0, 0x10FFFF);
+    }
+    out.push(']');
+    if let Some(removed) = removed.filter(|r| !r.is_empty()) {
+        out.push_str("--[");
+        out.push_str(removed);
+        out.push(']');
+    }
+    out.push(']');
     true
 }
 
@@ -1575,7 +1633,7 @@ fn parse_class_into(
         }
         if let Some((nt, u_neg, u_name)) = parse_unicode_class(s, t)? {
             class_runes = class_runes.saturating_add(unicode_class_rune_estimate(u_name));
-            if push_unicode_class_in_class(out, &s[t..nt], u_neg, u_name) {
+            if push_unicode_class_in_class(out, u_neg, u_name, fold_case) {
                 any_item = true;
             }
             t = nt;
@@ -1620,10 +1678,16 @@ fn parse_class_into(
             if push_class_range_no_surrogates(out, lo, hi) {
                 any_item = true;
             }
+            if fold_case {
+                push_unicode_17_folds(out, lo, hi);
+            }
         } else {
             class_runes = class_runes.saturating_add(2);
             if push_class_range_no_surrogates(out, lo, lo) {
                 any_item = true;
+            }
+            if fold_case {
+                push_unicode_17_folds(out, lo, lo);
             }
         }
     }
