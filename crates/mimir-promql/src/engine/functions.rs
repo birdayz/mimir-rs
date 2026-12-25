@@ -2932,12 +2932,9 @@ fn reset_histograms(
         }
     }
     for sample in &mut native {
-        let mut b = LabelsBuilder::new(sample.metric.clone());
-        b.del(&["le"]);
-        let key_metric = b.labels();
         if let Some(pos) = by_sig
             .iter()
-            .position(|m| m.metric == key_metric && !m.buckets.is_empty())
+            .position(|m| m.metric == sample.metric && !m.buckets.is_empty())
         {
             let metric_name = if enable_delayed_name_removal {
                 get_metric_name(&sample.metric)
@@ -3103,10 +3100,10 @@ fn func_histogram_quantile(
             });
         }
     }
-    for mb in classic {
+    for mut mb in classic {
         if !mb.buckets.is_empty() {
             let (quantile, forced, _fixed, min_bucket, max_bucket, max_diff) =
-                bucket_quantile(q, &mb.buckets.clone());
+                bucket_quantile(q, &mut mb.buckets);
             if forced {
                 let metric_name = if enh.enable_delayed_name_removal {
                     get_metric_name(&mb.metric)
@@ -3158,7 +3155,7 @@ fn func_histogram_quantiles(
             .or_insert_with(|| format_open_metrics_float(q));
         qs.push(q);
     }
-    let (classic, native, a) =
+    let (mut classic, native, a) =
         reset_histograms(in_vec, &args.0[0], enh.enable_delayed_name_removal);
     annos.merge(&a);
     let mut out = std::mem::take(&mut enh.out);
@@ -3183,10 +3180,10 @@ fn func_histogram_quantiles(
                 });
             }
         }
-        for mb in &classic {
+        for mb in &mut classic {
             if !mb.buckets.is_empty() {
                 let (hq, forced, _fixed, min_bucket, max_bucket, max_diff) =
-                    bucket_quantile(q, &mb.buckets.clone());
+                    bucket_quantile(q, &mut mb.buckets);
                 if forced {
                     let metric_name = if enh.enable_delayed_name_removal {
                         get_metric_name(&mb.metric)
