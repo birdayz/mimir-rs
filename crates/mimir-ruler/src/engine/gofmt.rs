@@ -10,7 +10,7 @@ pub(crate) struct Digits {
 
 fn decimal_digits(v: f64, prec: Option<usize>) -> Digits {
     let s = match prec {
-        None => format!("{:e}", v.abs()),
+        None => mimir_common::go_float::shortest_exp(v.abs()),
         Some(p) => format!("{:.*e}", p.saturating_sub(1), v.abs()),
     };
     let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
@@ -326,6 +326,7 @@ mod tests {
         assert_eq!(format_float(2.0, 'f', 1), "2.0");
         assert_eq!(format_float(1.5, 'e', 2), "1.50e+00");
         assert_eq!(format_float(1.25, 'e', -1), "1.25e+00");
+        assert_eq!(format_float_v(2f64.powi(-25)), "2.9802322387695312e-08");
     }
 
     #[test]
