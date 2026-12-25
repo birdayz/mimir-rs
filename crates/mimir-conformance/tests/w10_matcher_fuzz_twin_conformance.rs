@@ -408,6 +408,17 @@ struct RegexFuzzResponse {
     cases: Vec<RegexFuzzCase>,
 }
 
+/// Whether `pattern` contains a `\x{D800}`..`\x{DFFF}` escape. No label value contains a surrogate, but
+/// where Go turns one into a string it becomes U+FFFD, and only its fast paths do that: Go matches
+/// `a\x{DFFF}.*` against `"a\u{fffd}"`, but not `(?i)a\x{DFFF}.*`.
+fn has_surrogate(pattern: &str) -> bool {
+    pattern.split(r"\x{").skip(1).any(|rest| {
+        rest.split_once('}')
+            .and_then(|(hex, _)| u32::from_str_radix(hex, 16).ok())
+            .is_some_and(|r| (0xD800..=0xDFFF).contains(&r))
+    })
+}
+
 #[test]
 fn regex_matchers_agree_with_go() {
     let seed = env_u64("MATCHER_FUZZ_SEED", 1);
@@ -416,7 +427,7 @@ fn regex_matchers_agree_with_go() {
     let mut bad = Vec::new();
     let mut bad_count = 0usize;
     let (mut valid, mut comparisons, mut positive) = (0usize, 0usize, 0usize);
-    let mut go_bugs = 0usize;
+    let (mut go_bugs, mut surrogates) = (0usize, 0usize);
     let (mut set_diff, mut prefix_diff, mut optimized_diff) = (0usize, 0usize, 0usize);
     let mut done = 0;
     while done < total {
@@ -489,6 +500,7 @@ fn regex_matchers_agree_with_go() {
                     match catch_unwind(AssertUnwindSafe(|| m.matches(s))) {
                         Ok(got) if got == want => {}
                         Ok(got) if got == std_want => go_bugs += 1,
+                        Ok(false) if has_surrogate(p) && s.contains('\u{fffd}') => surrogates += 1,
                         got => {
                             report(format!(
                                 "{} on {}: go={want} rust={got:?}",
@@ -513,7 +525,7 @@ fn regex_matchers_agree_with_go() {
     }
     println!(
         "seed={seed} patterns={done} valid={valid} comparisons={comparisons} positive={positive} \
-         mismatches={bad_count} agrees_with_std_not_go={go_bugs}; optimizer differences: set_matches={set_diff} \
+         mismatches={bad_count} agrees_with_std_not_go={go_bugs} surrogates={surrogates}; optimizer differences: set_matches={set_diff} \
          prefix={prefix_diff} optimized={optimized_diff}"
     );
     assert!(
