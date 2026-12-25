@@ -482,6 +482,24 @@ pub mod ingester_client {
             self.inner.unary(req, path, codec).await
         }
 
+        /// `/cortex.Ingester/Push` with a [`super::cortexpb::SharedWriteRequestSlice`], which
+        /// encodes this replica's series straight out of the shared request (no per-series clone).
+        pub async fn push_shared_slice(
+            &mut self,
+            request: impl tonic::IntoRequest<super::cortexpb::SharedWriteRequestSlice>,
+        ) -> std::result::Result<tonic::Response<super::cortexpb::WriteResponse>, tonic::Status>
+        {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/cortex.Ingester/Push");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("cortex.Ingester", "Push"));
+            self.inner.unary(req, path, codec).await
+        }
+
         pub async fn query_stream(
             &mut self,
             request: impl tonic::IntoRequest<super::QueryRequest>,
