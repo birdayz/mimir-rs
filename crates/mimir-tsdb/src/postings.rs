@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::labels::SymbolLabels;
 use crate::matcher::{LabelMatcher, MatchType};
-use crate::symbols::{SymbolId, SymbolTable};
+use crate::symbols::{SharedSymbols, SymbolId, SymbolSource, SymbolTable};
 
 /// Canonical key `(SymbolId::EMPTY, SymbolId::EMPTY)` storing all series refs in `MemPostings`.
 pub const ALL_POSTINGS_KEY: (SymbolId, SymbolId) = (SymbolId::EMPTY, SymbolId::EMPTY);
@@ -121,6 +121,21 @@ pub trait PostingsSource {
 }
 
 const POSTINGS_STRIPES: usize = 64;
+
+/// Label values matched per acquisition of the symbol table lock.
+const MATCH_BATCH: usize = 256;
+
+enum EvalError {
+    /// Symbols were renumbered while the table was unlocked.
+    StaleSymbols,
+    Postings(PostingsError),
+}
+
+impl From<PostingsError> for EvalError {
+    fn from(e: PostingsError) -> Self {
+        Self::Postings(e)
+    }
+}
 
 #[derive(Debug, Default)]
 struct PostingsList {
@@ -1076,6 +1091,34 @@ impl MemPostings {
         symbols: &SymbolTable,
         matchers: &[LabelMatcher],
     ) -> Result<Vec<u64>, PostingsError> {
+        self.eval_matchers(symbols, matchers).map_err(|e| match e {
+            EvalError::Postings(e) => e,
+            EvalError::StaleSymbols => unreachable!("a borrowed table cannot be renumbered"),
+        })
+    }
+
+    /// [`Self::postings_for_matchers`] without holding the symbol table lock while matching label
+    /// values: a waiting writer blocks all new readers, so one slow regex would stall every query
+    /// as soon as a series with a new label value is created (Go `PostingsForLabelMatching`).
+    pub(crate) fn postings_for_matchers_shared(
+        &self,
+        symbols: &RwLock<SymbolTable>,
+        matchers: &[LabelMatcher],
+    ) -> Result<Vec<u64>, PostingsError> {
+        let shared = SharedSymbols::new(symbols);
+        match self.eval_matchers(&shared, matchers) {
+            Ok(refs) if shared.with(|_| ()).is_some() => Ok(refs),
+            Err(EvalError::Postings(e)) => Err(e),
+            // The ids used so far were renumbered by a symbol GC.
+            _ => self.postings_for_matchers(&symbols.read(), matchers),
+        }
+    }
+
+    fn eval_matchers<S: SymbolSource>(
+        &self,
+        symbols: &S,
+        matchers: &[LabelMatcher],
+    ) -> Result<Vec<u64>, EvalError> {
         if matchers.is_empty() {
             return Ok(Vec::new());
         }
@@ -1127,7 +1170,7 @@ impl MemPostings {
             if len == 0 {
                 for m in &subtracting {
                     if m.name.is_empty() && m.value.is_empty() {
-                        return Err(PostingsError::UnexpectedAllPostings);
+                        return Err(PostingsError::UnexpectedAllPostings.into());
                     }
                 }
                 return Ok(Vec::new());
@@ -1139,7 +1182,7 @@ impl MemPostings {
         // BEFORE resolving any subtracting matcher.
         for m in intersecting {
             if m.name.is_empty() && m.value.is_empty() {
-                return Err(PostingsError::UnexpectedAllPostings);
+                return Err(PostingsError::UnexpectedAllPostings.into());
             }
             if m.match_type == MatchType::RegexMatch && m.value == ".*" {
                 continue;
@@ -1148,7 +1191,10 @@ impl MemPostings {
                 return Ok(Vec::new());
             }
             if m.match_type == MatchType::RegexMatch && m.value == ".+" {
-                match self.resolve_all_values_term(symbols, &m.name) {
+                match symbols
+                    .with(|s| self.resolve_all_values_term(s, &m.name))
+                    .ok_or(EvalError::StaleSymbols)?
+                {
                     Some(t) => its.push(t),
                     None => return Ok(Vec::new()),
                 }
@@ -1156,13 +1202,13 @@ impl MemPostings {
             }
             let is_not = matches!(m.match_type, MatchType::NotEqual | MatchType::RegexNotMatch);
             if is_not {
-                let inv = m.inverse()?;
-                match self.resolve_inverse_single_matcher_term(symbols, &inv) {
+                let inv = m.inverse().map_err(PostingsError::from)?;
+                match self.resolve_inverse_single_matcher_term(symbols, &inv)? {
                     Some(t) => its.push(t),
                     None => return Ok(Vec::new()),
                 }
             } else {
-                match self.resolve_single_matcher_term(symbols, m) {
+                match self.resolve_single_matcher_term(symbols, m)? {
                     Some(t) => its.push(t),
                     None => return Ok(Vec::new()),
                 }
@@ -1188,7 +1234,7 @@ impl MemPostings {
         if acc.is_empty() {
             for m in &subtracting {
                 if m.name.is_empty() && m.value.is_empty() {
-                    return Err(PostingsError::UnexpectedAllPostings);
+                    return Err(PostingsError::UnexpectedAllPostings.into());
                 }
             }
             return Ok(Vec::new());
@@ -1202,7 +1248,7 @@ impl MemPostings {
             let mut not_its: SmallVec<[MemTerm; 4]> = SmallVec::new();
             for m in subtracting {
                 if m.name.is_empty() && m.value.is_empty() {
-                    return Err(PostingsError::UnexpectedAllPostings);
+                    return Err(PostingsError::UnexpectedAllPostings.into());
                 }
                 if m.match_type == MatchType::RegexMatch && m.value == ".*" {
                     continue;
@@ -1211,17 +1257,20 @@ impl MemPostings {
                     return Ok(Vec::new());
                 }
                 if m.match_type == MatchType::RegexNotMatch && m.value == ".+" {
-                    if let Some(t) = self.resolve_all_values_term(symbols, &m.name) {
+                    if let Some(t) = symbols
+                        .with(|s| self.resolve_all_values_term(s, &m.name))
+                        .ok_or(EvalError::StaleSymbols)?
+                    {
                         not_its.push(t);
                     }
                     continue;
                 }
                 if label_must_be_set.contains(m.name.as_str()) {
-                    let inv = m.inverse()?;
-                    if let Some(t) = self.resolve_single_matcher_term(symbols, &inv) {
+                    let inv = m.inverse().map_err(PostingsError::from)?;
+                    if let Some(t) = self.resolve_single_matcher_term(symbols, &inv)? {
                         not_its.push(t);
                     }
-                } else if let Some(t) = self.resolve_inverse_single_matcher_term(symbols, m) {
+                } else if let Some(t) = self.resolve_inverse_single_matcher_term(symbols, m)? {
                     not_its.push(t);
                 }
             }
@@ -1236,39 +1285,43 @@ impl MemPostings {
         Ok(acc.into_u64_vec())
     }
 
-    fn resolve_single_matcher_term(
+    fn resolve_single_matcher_term<S: SymbolSource>(
         &self,
-        symbols: &SymbolTable,
+        symbols: &S,
         m: &LabelMatcher,
-    ) -> Option<MemTerm> {
-        if m.match_type == MatchType::Equal {
-            return self.resolve_single_value_term(symbols, &m.name, &m.value);
-        }
-        if m.match_type == MatchType::RegexMatch {
-            if let Some(set) = m.set_matches() {
-                return self.resolve_set_values_term(symbols, &m.name, set);
+    ) -> Result<Option<MemTerm>, EvalError> {
+        let term = match m.match_type {
+            MatchType::Equal => {
+                symbols.with(|s| self.resolve_single_value_term(s, &m.name, &m.value))
             }
-        }
-        self.resolve_matching_term(symbols, &m.name, |v| m.matches(v))
+            MatchType::RegexMatch if m.set_matches().is_some() => {
+                let set = m.set_matches().unwrap_or_default();
+                symbols.with(|s| self.resolve_set_values_term(s, &m.name, set))
+            }
+            _ => return self.resolve_matching_term(symbols, &m.name, |v| m.matches(v)),
+        };
+        term.ok_or(EvalError::StaleSymbols)
     }
 
-    fn resolve_inverse_single_matcher_term(
+    fn resolve_inverse_single_matcher_term<S: SymbolSource>(
         &self,
-        symbols: &SymbolTable,
+        symbols: &S,
         m: &LabelMatcher,
-    ) -> Option<MemTerm> {
-        if m.match_type == MatchType::RegexNotMatch {
-            if let Some(set) = m.set_matches() {
-                return self.resolve_set_values_term(symbols, &m.name, set);
+    ) -> Result<Option<MemTerm>, EvalError> {
+        let term = match m.match_type {
+            MatchType::RegexNotMatch if m.set_matches().is_some() => {
+                let set = m.set_matches().unwrap_or_default();
+                symbols.with(|s| self.resolve_set_values_term(s, &m.name, set))
             }
-        }
-        if m.match_type == MatchType::NotEqual {
-            return self.resolve_single_value_term(symbols, &m.name, &m.value);
-        }
-        if m.value.is_empty() && matches!(m.match_type, MatchType::RegexMatch | MatchType::Equal) {
-            return self.resolve_all_values_term(symbols, &m.name);
-        }
-        self.resolve_matching_term(symbols, &m.name, |v| !m.matches(v))
+            MatchType::NotEqual => {
+                symbols.with(|s| self.resolve_single_value_term(s, &m.name, &m.value))
+            }
+            MatchType::RegexMatch | MatchType::Equal if m.value.is_empty() => {
+                symbols.with(|s| self.resolve_all_values_term(s, &m.name))
+            }
+            _ => return self.resolve_matching_term(symbols, &m.name, |v| !m.matches(v)),
+        };
+        term.ok_or(EvalError::StaleSymbols)
     }
 
     fn resolve_single_value_term(
@@ -1406,38 +1459,61 @@ impl MemPostings {
         (len_hint > 0).then_some(MemTerm::AllValuesForName { name_id, len_hint })
     }
 
-    fn resolve_matching_term(
+    fn resolve_matching_term<S: SymbolSource>(
         &self,
-        symbols: &SymbolTable,
+        symbols: &S,
         name: &str,
         mut pred: impl FnMut(&str) -> bool,
-    ) -> Option<MemTerm> {
-        let name_id = symbols.get(name)?;
+    ) -> Result<Option<MemTerm>, EvalError> {
+        let Some(name_id) = symbols
+            .with(|s| s.get(name))
+            .ok_or(EvalError::StaleSymbols)?
+        else {
+            return Ok(None);
+        };
         if name_id == ALL_POSTINGS_KEY.0 {
             if !pred("") {
-                return None;
+                return Ok(None);
             }
             let len = self.all_postings.read().len();
-            return (len > 0).then_some(MemTerm::AllPostings { len_hint: len });
+            return Ok((len > 0).then_some(MemTerm::AllPostings { len_hint: len }));
         }
+        let lvs = {
+            let stripe = self.stripes[Self::stripe_idx(name_id)].read();
+            stripe.lvs.get(&name_id).cloned().unwrap_or_default()
+        };
+        let mut matching: Vec<SymbolId> = Vec::new();
+        for batch in lvs.chunks(MATCH_BATCH) {
+            symbols
+                .with(|s| {
+                    let matches = |vid: &SymbolId| pred(s.try_resolve(*vid).unwrap_or_default());
+                    matching.extend(batch.iter().copied().filter(matches));
+                })
+                .ok_or(EvalError::StaleSymbols)?;
+        }
+        Ok(self.non_empty_values_term(name_id, matching))
+    }
+
+    fn non_empty_values_term(
+        &self,
+        name_id: SymbolId,
+        candidates: Vec<SymbolId>,
+    ) -> Option<MemTerm> {
         let stripe = self.stripes[Self::stripe_idx(name_id)].read();
-        let lvs = stripe.lvs.get(&name_id)?;
         let vm = stripe.m.get(&name_id)?;
         let mut value_ids: SmallVec<[SymbolId; 8]> = SmallVec::new();
         let mut len_hint = 0usize;
-        for &vid in lvs {
-            if pred(symbols.resolve(vid)) {
-                let s_len = vm.get(&vid).map_or(0, Vec::len);
-                let o_len = if stripe.overflow.is_empty() {
-                    0
-                } else {
-                    stripe.overflow.get(&(name_id, vid)).map_or(0, Vec::len)
-                };
-                let total = s_len + o_len;
-                if total > 0 {
-                    len_hint += total;
-                    value_ids.push(vid);
-                }
+        for vid in candidates {
+            let s_len = vm.get(&vid).map_or(0, Vec::len);
+            let o_len = if stripe.overflow.is_empty() {
+                0
+            } else {
+                stripe.overflow.get(&(name_id, vid)).map_or(0, Vec::len)
+            };
+            let total = s_len + o_len;
+            if total > 0 {
+                len_hint += total;
+                value_ids.push(vid);
             }
         }
         if value_ids.is_empty() {
@@ -4896,6 +4972,39 @@ mod tests {
             let via_trait = postings_for_matchers(&src, ms).unwrap();
             assert_eq!(via_trait, generic, "trait fast-path mismatch for {ms:?}");
         }
+    }
+
+    #[test]
+    fn slow_matchers_release_the_symbol_table_between_batches() {
+        struct Counting<'a>(SharedSymbols<'a>, std::cell::Cell<usize>);
+        impl SymbolSource for Counting<'_> {
+            fn with<R>(&self, f: impl FnOnce(&SymbolTable) -> R) -> Option<R> {
+                self.1.set(self.1.get() + 1);
+                self.0.with(f)
+            }
+        }
+
+        let values = MATCH_BATCH * 3 + 1;
+        let mut syms = SymbolTable::new();
+        let p = MemPostings::new();
+        for i in 0..values {
+            let uid = format!("u{i}-x");
+            p.add(
+                i as u64 + 1,
+                &SymbolLabels::from_pairs(&mut syms, [("uid", uid.as_str())]),
+            );
+        }
+        let lock = RwLock::new(syms);
+        let src = Counting(SharedSymbols::new(&lock), std::cell::Cell::new(0));
+        let ms = [LabelMatcher::new(MatchType::RegexMatch, "uid", "u.*-x").unwrap()];
+        let refs = p.eval_matchers(&src, &ms).unwrap_or_default();
+        assert_eq!(refs.len(), values);
+        assert!(src.1.get() >= values.div_ceil(MATCH_BATCH));
+
+        let renumbered = SymbolTable::new().succeed(&lock.read());
+        *lock.write() = renumbered;
+        let stale = p.eval_matchers(&src, &ms);
+        assert!(matches!(stale, Err(EvalError::StaleSymbols)));
     }
 
     #[test]

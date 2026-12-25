@@ -57,7 +57,7 @@ use crate::labels::{
 use crate::matcher::LabelMatcher;
 use crate::metadata::{MetadataError, MetadataLimits, UserMetricsMetadata};
 use crate::metrics::{native_histogram, FnGaugeCollector};
-use crate::postings::{postings_for_matchers, MemPostings, PostingsBatchScratch, PostingsError};
+use crate::postings::{MemPostings, PostingsBatchScratch, PostingsError};
 use crate::postings_cache::{
     next_postings_cache_source_id, PostingsForMatchersCache, PostingsForMatchersCacheConfig,
 };
@@ -5756,7 +5756,7 @@ impl Head {
 
         if self.num_series() == 0 && self.postings.is_all_empty() {
             self.postings.clear_and_shrink();
-            *syms = SymbolTable::new();
+            *syms = SymbolTable::new().succeed(&syms);
             self.symbol_arena_baseline_bytes
                 .store(syms.bytes_len() as u64, Ordering::Release);
             self.deleted_series_since_symbol_gc
@@ -5839,7 +5839,7 @@ impl Head {
                     }
                 }
             }
-            *syms = new_syms;
+            *syms = new_syms.succeed(&syms);
         }
         self.symbol_arena_baseline_bytes
             .store(syms.bytes_len() as u64, Ordering::Release);
@@ -12065,9 +12065,9 @@ impl Head {
             matchers,
             concurrent || self.postings_cache.force(),
             || {
-                let syms = self.symbols.read();
-                let view = self.postings.as_source(&syms);
-                Ok(postings_for_matchers(&view, matchers)?)
+                Ok(self
+                    .postings
+                    .postings_for_matchers_shared(&self.symbols, matchers)?)
             },
         )
     }
@@ -12085,9 +12085,9 @@ impl Head {
                 matchers,
                 concurrent || self.postings_cache.force(),
                 || {
-                    let syms = self.symbols.read();
-                    let view = self.postings.as_source(&syms);
-                    Ok(postings_for_matchers(&view, matchers)?)
+                    Ok(self
+                        .postings
+                        .postings_for_matchers_shared(&self.symbols, matchers)?)
                 },
             )
     }
@@ -12126,9 +12126,9 @@ impl Head {
         &self,
         matchers: &[LabelMatcher],
     ) -> Result<Vec<u64>, HeadError> {
-        let syms = self.symbols.read();
-        let view = self.postings.as_source(&syms);
-        Ok(postings_for_matchers(&view, matchers)?)
+        Ok(self
+            .postings
+            .postings_for_matchers_shared(&self.symbols, matchers)?)
     }
 
     /// Direct (`PostingsForMatchersCache`-bypassing) evaluation returning `Arc<[u64]>`.
@@ -22153,6 +22153,73 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         reader.join().unwrap();
+        head.close().unwrap();
+    }
+
+    #[test]
+    fn matcher_evaluation_survives_concurrent_symbol_renumbering() {
+        const KEPT: usize = 600;
+        let dir = tempfile::tempdir().unwrap();
+        let head = Arc::new(Head::open(dir.path(), HeadOptions::default(), i64::MIN).unwrap());
+        let round = |r: i64| {
+            let t = r * 10_000;
+            let mut app = head.appender();
+            for i in 0..3_000usize {
+                let uid = format!("gone-{r}-{i}");
+                app.append_float(None, &[("__name__", "m"), ("uid", uid.as_str())], t, 1.0)
+                    .unwrap();
+            }
+            for i in 0..KEPT {
+                let uid = format!("kept-{i}");
+                app.append_float(
+                    None,
+                    &[("__name__", "m"), ("uid", uid.as_str())],
+                    t + 9_000,
+                    1.0,
+                )
+                .unwrap();
+            }
+            app.commit().unwrap();
+            head.truncate_memory(t + 5_000).unwrap();
+        };
+        round(1);
+        let before = head.symbols.read().generation();
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let kept = LabelMatcher::new(MatchType::RegexMatch, "uid", "k.*t-.+").unwrap();
+                    let not_gone =
+                        LabelMatcher::new(MatchType::RegexNotMatch, "uid", "g.*e-.+").unwrap();
+                    let name = LabelMatcher::new(MatchType::Equal, "__name__", "m").unwrap();
+                    while !stop.load(Ordering::Relaxed) {
+                        for m in [&kept, &not_gone] {
+                            let refs = head
+                                .postings_for_matchers_direct(&[name.clone(), m.clone()])
+                                .unwrap();
+                            // Refs of series deleted meanwhile may remain, as in Go.
+                            let live: Vec<_> = refs
+                                .iter()
+                                .filter_map(|r| head.series.get_by_id(*r))
+                                .collect();
+                            assert!(
+                                live.iter()
+                                    .all(|e| e.labels.get("uid").starts_with("kept-")),
+                                "{m:?}"
+                            );
+                            assert_eq!(live.len(), KEPT, "{m:?}");
+                        }
+                    }
+                });
+            }
+            for r in 2..25 {
+                round(r);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let after = head.symbols.read().generation();
+        assert!(after >= before + 10, "renumbered {} times", after - before);
         head.close().unwrap();
     }
 

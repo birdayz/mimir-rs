@@ -4,6 +4,7 @@
 //! and github.com/prometheus/prometheus/tsdb/addsymbol.go.
 
 use hashbrown::HashTable;
+use parking_lot::RwLock;
 use thiserror::Error;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -55,8 +56,42 @@ pub struct SymbolTable {
     data: Vec<u8>,
     entries: Vec<SymbolEntry>,
     table: HashTable<u32>,
+    /// Changes whenever existing [`SymbolId`]s are renumbered.
+    generation: u64,
     #[cfg(test)]
     fail_next_intern: bool,
+}
+
+/// Access to a [`SymbolTable`] that may be released between calls.
+pub(crate) trait SymbolSource {
+    /// Runs `f` on the table, or returns `None` if ids obtained earlier are no longer valid.
+    fn with<R>(&self, f: impl FnOnce(&SymbolTable) -> R) -> Option<R>;
+}
+
+impl SymbolSource for SymbolTable {
+    fn with<R>(&self, f: impl FnOnce(&SymbolTable) -> R) -> Option<R> {
+        Some(f(self))
+    }
+}
+
+/// Locks the table only for the duration of each [`SymbolSource::with`] call.
+pub(crate) struct SharedSymbols<'a> {
+    table: &'a RwLock<SymbolTable>,
+    generation: u64,
+}
+
+impl<'a> SharedSymbols<'a> {
+    pub(crate) fn new(table: &'a RwLock<SymbolTable>) -> Self {
+        let generation = table.read().generation;
+        Self { table, generation }
+    }
+}
+
+impl SymbolSource for SharedSymbols<'_> {
+    fn with<R>(&self, f: impl FnOnce(&SymbolTable) -> R) -> Option<R> {
+        let table = self.table.read();
+        (table.generation == self.generation).then(|| f(&table))
+    }
 }
 
 impl Default for SymbolTable {
@@ -79,9 +114,21 @@ impl SymbolTable {
             data: Vec::with_capacity(bytes_cap),
             entries,
             table: HashTable::with_capacity(symbol_cap),
+            generation: 0,
             #[cfg(test)]
             fail_next_intern: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Marks `self` as the replacement of `old` with renumbered ids.
+    pub(crate) fn succeed(mut self, old: &Self) -> Self {
+        self.generation = old.generation + 1;
+        self
     }
 
     #[inline]
