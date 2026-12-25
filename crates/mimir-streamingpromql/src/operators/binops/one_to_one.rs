@@ -1005,8 +1005,25 @@ impl OneToOneVectorVectorBinaryOperation {
 
     fn validate_right_groups(&mut self) -> Result<(), Error> {
         for side_idx in std::mem::take(&mut self.right_validation_groups) {
-            self.populate_right_side(side_idx)?;
-            let data = std::mem::take(&mut self.right_sides[side_idx].merged_data);
+            let indices = self.right_sides[side_idx]
+                .right_series_indices
+                .take()
+                .unwrap_or_default();
+            let data = self
+                .right_buffer
+                .as_mut()
+                .ok_or_else(|| Error::from("right buffer missing"))?
+                .get_series(&indices)
+                .map_err(|err| Error::Wrapped {
+                    prefix: "read unmatched right-side group for fill validation".into(),
+                    source: Box::new(err),
+                })?;
+            let data = self
+                .merge_single_side(data, indices, false)
+                .map_err(|err| Error::Wrapped {
+                    prefix: "validate unmatched right-side group for fill".into(),
+                    source: Box::new(err),
+                })?;
             put_instant_vector_series_data(data, &self.tracker);
         }
         Ok(())

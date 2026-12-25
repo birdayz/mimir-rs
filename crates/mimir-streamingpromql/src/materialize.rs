@@ -356,16 +356,26 @@ pub fn materialize_node(
         )));
     }
     if let Some(n) = node.as_any().downcast_ref::<DropName>() {
-        return match materialize_node(child(n, 0, "DropName")?, time_range, ctx)? {
+        let inner_node = child(n, 0, "DropName")?;
+        return match materialize_node(inner_node, time_range, ctx)? {
             MaterializedOperator::Instant(inner) => Ok(MaterializedOperator::Instant(Box::new(
                 DropNameInstant::new(inner, Arc::clone(&ctx.memory_tracker)),
             ))),
             MaterializedOperator::Range(inner) => Ok(MaterializedOperator::Range(Box::new(
                 DropNameRange::new(inner, Arc::clone(&ctx.memory_tracker)),
             ))),
-            _ => Err(Error::Message(
-                "unexpected inner operator type for DropName".into(),
-            )),
+            _ => Err(Error::Message(format!(
+                "unexpected inner operator type for &{{NodeIdentifier:{{NodeId:{}}} DropNameDetails:&DropNameDetails{{}} Inner:{:p}}} DropName node, this is a bug: {}",
+                n.node_id,
+                std::ptr::from_ref(inner_node).cast::<()>(),
+                match inner_node.node_type() {
+                    crate::planning::NodeType::UnaryExpression => "*scalars.UnaryNegationOfScalar",
+                    crate::planning::NodeType::StepInvariantExpression => {
+                        "*operators.StepInvariantScalarOperator"
+                    }
+                    _ => "types.Operator",
+                }
+            ))),
         };
     }
     if let Some(n) = node.as_any().downcast_ref::<StepInvariantExpression>() {
