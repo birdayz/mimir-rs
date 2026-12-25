@@ -175,6 +175,9 @@ blocks_storage:
   tsdb:
     dir: {}
     ship_interval: 1h
+    # Idle compaction starts at a random time and rejects writes meanwhile.
+    head_compaction_idle_timeout: 0s
+    head_compaction_interval: 15m
     retention_period: 48h
     wal_compression_enabled: true
     flush_blocks_on_shutdown: false
@@ -475,6 +478,90 @@ impl CanonicalSample {
             Self::Float { t, .. } | Self::IntHist { t, .. } | Self::FloatHist { t, .. } => *t,
         }
     }
+
+    /// The same sample with histogram buckets as `(index, 1)` spans and absolute counts, without
+    /// the empty ones.
+    fn without_empty_buckets(&self) -> Self {
+        fn indexes(spans: &[(i32, u32)]) -> Vec<i32> {
+            let mut next = 0;
+            let mut out = Vec::new();
+            for &(offset, len) in spans {
+                next += offset;
+                for _ in 0..len {
+                    out.push(next);
+                    next += 1;
+                }
+            }
+            out
+        }
+        fn int(spans: &mut Vec<(i32, u32)>, deltas: &mut Vec<i64>) {
+            let at = indexes(spans);
+            assert_eq!(at.len(), deltas.len());
+            let mut count = 0;
+            let counts: Vec<i64> = deltas
+                .iter()
+                .map(|d| {
+                    count += d;
+                    count
+                })
+                .collect();
+            let kept = || at.iter().zip(&counts).filter(|(_, c)| **c != 0);
+            *spans = kept().map(|(i, _)| (*i, 1)).collect();
+            *deltas = kept().map(|(_, c)| *c).collect();
+        }
+        fn float(spans: &mut Vec<(i32, u32)>, bits: &mut Vec<u64>) {
+            let at = indexes(spans);
+            assert_eq!(at.len(), bits.len());
+            let kept: Vec<(i32, u64)> = at
+                .into_iter()
+                .zip(bits.iter().copied())
+                .filter(|(_, b)| f64::from_bits(*b) != 0.0)
+                .collect();
+            *spans = kept.iter().map(|(i, _)| (*i, 1)).collect();
+            *bits = kept.iter().map(|(_, b)| *b).collect();
+        }
+        let mut out = self.clone();
+        match &mut out {
+            Self::Float { .. } => {}
+            Self::IntHist {
+                p_spans,
+                p_buckets,
+                n_spans,
+                n_buckets,
+                ..
+            } => {
+                int(p_spans, p_buckets);
+                int(n_spans, n_buckets);
+            }
+            Self::FloatHist {
+                p_spans,
+                p_bucket_bits,
+                n_spans,
+                n_bucket_bits,
+                ..
+            } => {
+                float(p_spans, p_bucket_bits);
+                float(n_spans, n_bucket_bits);
+            }
+        }
+        out
+    }
+}
+
+/// Go's `OOOChunk.ToEncodedChunks` hands its stored histograms to `AppendHistogram`, which adds the
+/// chunk's empty buckets to them, so in Go every read can change the layout later reads return.
+fn without_empty_buckets(series: &[CanonicalSeriesStream]) -> Vec<CanonicalSeriesStream> {
+    series
+        .iter()
+        .map(|s| CanonicalSeriesStream {
+            labels: s.labels.clone(),
+            samples: s
+                .samples
+                .iter()
+                .map(CanonicalSample::without_empty_buckets)
+                .collect(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1088,18 +1175,25 @@ async fn assert_all_10_read_rpcs_identical(
         ),
     );
 
-    assert_eq!(
-        rust_snap.query_full, go_snap.query_full,
-        "[{ctx}][{tenant}] QueryStream(full) mismatch"
-    );
-    assert_eq!(
-        rust_snap.query_narrow, go_snap.query_narrow,
-        "[{ctx}][{tenant}] QueryStream(narrow) mismatch"
-    );
-    assert_eq!(
-        rust_snap.query_filtered, go_snap.query_filtered,
-        "[{ctx}][{tenant}] QueryStream(filtered) mismatch"
-    );
+    for (what, rust, go) in [
+        ("full", &rust_snap.query_full, &go_snap.query_full),
+        ("narrow", &rust_snap.query_narrow, &go_snap.query_narrow),
+        (
+            "filtered",
+            &rust_snap.query_filtered,
+            &go_snap.query_filtered,
+        ),
+    ] {
+        if rust == go {
+            continue;
+        }
+        assert_eq!(
+            without_empty_buckets(rust),
+            without_empty_buckets(go),
+            "[{ctx}][{tenant}] QueryStream({what}) mismatch"
+        );
+        eprintln!("[{ctx}][{tenant}] QueryStream({what}): only empty histogram buckets differ");
+    }
     assert_eq!(
         rust_snap.label_names_all, go_snap.label_names_all,
         "[{ctx}][{tenant}] LabelNames(all) mismatch"
@@ -2369,15 +2463,19 @@ fn stateful_tsdb_differential_proptest_multi_seed() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(18);
 
+    let first: usize = std::env::var("W9_PROPTEST_FIRST")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
     block_on_for_tests(async {
-        for idx in 0..num_seeds {
+        for idx in first..first + num_seeds {
             let seed = default_seeds
                 .get(idx)
                 .copied()
                 .unwrap_or_else(|| 0xa076_1d64_78bd_642f_u64.wrapping_mul((idx + 1) as u64));
             eprintln!(
-                "=== [w9_stateful_tsdb_proptest] running seed {}/{num_seeds}: {seed:#018x} (steps_per_phase={steps_per_phase}) ===",
-                idx + 1
+                "=== [w9_stateful_tsdb_proptest] running seed {idx}: {seed:#018x} (steps_per_phase={steps_per_phase}) ===",
             );
             run_stateful_seed(seed, steps_per_phase).await;
         }

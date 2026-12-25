@@ -2632,9 +2632,13 @@ fn fuzz_frontend_exploratory_sweep() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let base: u64 = std::env::var("W5_FE_BASE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5000);
     let mut failures = Vec::new();
     for i in 0..n {
-        let seed = 5000 + i;
+        let seed = base + i;
         if let Err(e) = std::panic::catch_unwind(|| fe_run(&format!("fesweep{seed}"), seed, 150)) {
             failures.push(e.downcast_ref::<String>().cloned().unwrap_or_default());
         }
