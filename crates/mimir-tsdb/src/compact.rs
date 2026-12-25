@@ -3105,7 +3105,7 @@ struct BlockCursor<'a> {
     idx: &'a IndexReader,
     chk_r: &'a BlockChunksReader,
     tomb_r: &'a MemTombstones,
-    postings: Box<dyn PostingsIter>,
+    postings: Box<dyn PostingsIter + 'a>,
     mint: i64,
     maxt_inclusive: i64,
     chks: Vec<ChunkMeta>,
