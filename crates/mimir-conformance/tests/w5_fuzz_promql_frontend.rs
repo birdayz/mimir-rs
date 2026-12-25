@@ -1280,10 +1280,11 @@ struct Steps {
 /// Prometheus, vendored promql:
 /// - `count_values` and functions over classic histograms: engine.go, aggregationCountValues, and
 ///   functions.go, which ranges over signatureToMetricWithBuckets.
+/// - `info`: info.go, combineWithInfoSeries, which has no shortcut for a single step.
 /// - Over several steps, what assembles its result from a map of series: engine.go, rangeEval and
-///   the k-aggregations of rangeEvalAgg, and info.go, combineWithInfoSeries. The other aggregations,
-///   and functions of a range vector keep the order of their input. For `label_replace` and
-///   `label_join` see `MapOrderProof::merges_series`.
+///   the k-aggregations of rangeEvalAgg. The other aggregations, and functions of a range vector
+///   keep the order of their input. For `label_replace` and `label_join` see
+///   `MapOrderProof::merges_series`.
 fn returns_map_order(engine: &str, expr: &mimir_promql::Expr, steps: Steps) -> bool {
     use mimir_promql::{Expr, ItemType, ValueType};
     match expr {
@@ -1299,7 +1300,7 @@ fn returns_map_order(engine: &str, expr: &mimir_promql::Expr, steps: Steps) -> b
         }
         _ if engine != "prometheus" || expr.value_type() != ValueType::Vector => false,
         Expr::Call(c) => match c.func.name.as_str() {
-            "histogram_quantile" | "histogram_quantiles" | "histogram_fraction" => true,
+            "histogram_quantile" | "histogram_quantiles" | "histogram_fraction" | "info" => true,
             "label_replace" | "label_join" => false,
             _ => {
                 c.args.0.iter().all(|a| a.value_type() != ValueType::Matrix)
@@ -2854,9 +2855,12 @@ fn only_order_that_is_random_in_go_is_ignored() {
     assert!(!map_ordered("topk by (job) (2, g)", false));
     assert!(map_ordered("topk by (job) (2, g @ 300)", false));
     assert!(!map_ordered("topk(2, g)", true));
-    for expr in ["abs(g)", "g + c", "topk(2, g)", "info(g)"] {
+    for expr in ["abs(g)", "g + c", "topk(2, g)"] {
         assert!(map_ordered_in("prometheus", expr, false), "{expr}");
         assert!(!map_ordered_in("prometheus", expr, true), "{expr}");
+    }
+    for instant in [false, true] {
+        assert!(map_ordered_in("prometheus", "info(g)", instant));
     }
     for expr in [
         "sum by (job) (g)",
@@ -2980,6 +2984,26 @@ fn assert_no_failures(tally: &Tally) {
         tally.failures.len(),
         tally.failures.join("\n")
     );
+}
+
+/// Sweep seed 1600199: `topk` picks among equal values in the map order of `info`.
+#[test]
+fn map_order_explains_ties_from_info_at_one_step() {
+    oracle_bin_ready();
+    let mut rng = Rng::new(1_600_199);
+    let mut series = gen_dataset(&mut rng);
+    series.extend(gen_extended_series(&mut rng));
+    let q = Q {
+        expr: "topk by () (scalar(count(g)) - 3, \
+               info((c{job!=\"a\"} - ignoring(__name__) fill_left(1m) c)))"
+            .into(),
+        start_ms: 600_000,
+        end_ms: 600_000,
+        step_ms: 60_000,
+        instant: true,
+        delayed: false,
+    };
+    assert_eq!(Ok(()), explained_by_map_order("prometheus", &series, &q));
 }
 
 /// Sweep seeds on which the Rust MQE once differed from Go, one per cause.
