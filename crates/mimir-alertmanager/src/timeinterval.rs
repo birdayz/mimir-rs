@@ -725,7 +725,7 @@ impl ZoneInfo {
             return Err("tzfile has no local time types".into());
         }
         let version = *data.get(4).ok_or_else(|| "truncated tzfile".to_string())?;
-        let is_v2 = matches!(version, b'2' | b'3' | b'4');
+        let is_v2 = matches!(version, b'2'..=b'4');
         let (data_start, timecnt_actual, typecnt_actual, charcnt_actual) = if is_v2 {
             let h1 =
                 44 + timecnt * 4 + timecnt + typecnt * 6 + charcnt + leap * 8 + ttisstd + ttisgmt;
