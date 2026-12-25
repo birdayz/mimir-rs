@@ -107,7 +107,7 @@ mod tests {
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        let mut recv = Box::pin(rx.recv());
+        let mut recv = std::pin::pin!(rx.recv());
         assert!(recv.as_mut().poll(&mut cx).is_pending());
         drop(tx);
         assert_eq!(recv.as_mut().poll(&mut cx), Poll::Ready(None));
