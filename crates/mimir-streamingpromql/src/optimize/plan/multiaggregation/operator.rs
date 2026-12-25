@@ -220,7 +220,7 @@ impl MultiAggregatorGroupEvaluator {
                     )
                 })
         };
-        let mut annotations = if all_finalized_after {
+        let annotations = if all_finalized_after {
             self.cached_annotations.take().unwrap_or_default()
         } else {
             self.cached_annotations.clone().unwrap_or_default()
@@ -240,9 +240,6 @@ impl MultiAggregatorGroupEvaluator {
             stats.remove_all_subsets();
         }
         instance.finalized = true;
-        if let Some(own) = instance.annotations.take() {
-            annotations.merge(&own);
-        }
         Ok((stats, annotations))
     }
 
@@ -404,20 +401,16 @@ impl MultiAggregatorGroupEvaluator {
             return Err("invalid multi-aggregation instance".into());
         }
         let (mut stats, child_annotations) = self.finalize(index)?;
-        let mut annotations = self.instances[index]
-            .aggregator
-            .as_mut()
-            .map(|aggregator| std::mem::take(&mut aggregator.annotations))
-            .unwrap_or_default();
+        let mut annotations = self.instances[index].annotations.take().unwrap_or_default();
+        if let Some(aggregator) = self.instances[index].aggregator.as_mut() {
+            annotations.merge(&std::mem::take(&mut aggregator.annotations));
+        }
         annotations.merge(&child_annotations);
         if let Some(mut param) = self.instances[index].param.take() {
             let (param_stats, param_annotations) = param.finalize()?;
             stats.add(&param_stats)?;
             param_stats.clone_stats()?.close();
             annotations.merge(&param_annotations);
-        }
-        if let Some(own) = self.instances[index].annotations.take() {
-            annotations.merge(&own);
         }
         Ok((stats, annotations))
     }
@@ -447,7 +440,7 @@ fn clone_data(
     for point in &data.histograms {
         histograms.push(crate::types::HPoint {
             t: point.t,
-            h: point.h.as_ref().map(|h| Arc::new((**h).clone())),
+            h: point.h.as_ref().map(|h| Arc::new((**h).copy())),
         });
     }
     Ok(InstantVectorSeriesData { floats, histograms })
@@ -656,20 +649,16 @@ impl MultiAggregatorInstanceOperator {
         group: &mut MultiAggregatorGroupEvaluator,
     ) -> Result<(OperatorEvaluationStats, Annotations), Error> {
         let (mut stats, child_annotations) = group.finalize(self.group_index)?;
-        let mut annotations = self
-            .aggregator
-            .as_mut()
-            .map(|aggregator| std::mem::take(&mut aggregator.annotations))
-            .unwrap_or_default();
+        let mut annotations = self.annotations.take().unwrap_or_default();
+        if let Some(aggregator) = self.aggregator.as_mut() {
+            annotations.merge(&std::mem::take(&mut aggregator.annotations));
+        }
         annotations.merge(&child_annotations);
         if let Some(mut param) = self.param.take() {
             let (param_stats, param_annotations) = param.finalize()?;
             stats.add(&param_stats)?;
             param_stats.clone_stats()?.close();
             annotations.merge(&param_annotations);
-        }
-        if let Some(own) = self.annotations.take() {
-            annotations.merge(&own);
         }
         Ok((stats, annotations))
     }
