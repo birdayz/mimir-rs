@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use mimir_common::logging::go_format_float_v;
 use mimir_promql::labels::{LabelMatcher, MatchType as PromMatchType};
 use mimir_promql::{PositionRange, ValueType};
 use mimir_proto::streamingpromqlpb::core::*;
@@ -875,13 +876,13 @@ impl Node for BinaryExpression {
                 && fv.rhs_set
                 && (fv.lhs == fv.rhs || (fv.lhs.is_nan() && fv.rhs.is_nan()))
             {
-                builder.push_str(&format!(" fill ({})", format_float(fv.lhs)));
+                builder.push_str(&format!(" fill ({})", go_format_float_v(fv.lhs)));
             } else {
                 if fv.lhs_set {
-                    builder.push_str(&format!(" fill_left ({})", format_float(fv.lhs)));
+                    builder.push_str(&format!(" fill_left ({})", go_format_float_v(fv.lhs)));
                 }
                 if fv.rhs_set {
-                    builder.push_str(&format!(" fill_right ({})", format_float(fv.rhs)));
+                    builder.push_str(&format!(" fill_right ({})", go_format_float_v(fv.rhs)));
                 }
             }
         }
@@ -1137,7 +1138,7 @@ impl Node for NumberLiteral {
     }
 
     fn describe(&self) -> String {
-        format_float(self.details.value)
+        go_format_float_v(self.details.value)
     }
 
     fn result_type(&self) -> Result<ValueType, String> {
@@ -1891,33 +1892,6 @@ pub fn vector_matching_eq(a: Option<&VectorMatching>, b: Option<&VectorMatching>
 
 fn fill_values_eq(a: &VectorMatchFillValues, b: &VectorMatchFillValues) -> bool {
     a.lhs == b.lhs && a.lhs_set == b.lhs_set && a.rhs == b.rhs && a.rhs_set == b.rhs_set
-}
-
-fn format_float(v: f64) -> String {
-    if v.is_nan() {
-        "NaN".to_string()
-    } else if v == f64::INFINITY {
-        "+Inf".to_string()
-    } else if v == f64::NEG_INFINITY {
-        "-Inf".to_string()
-    } else if v == 0.0 {
-        if v.is_sign_negative() {
-            "-0".to_string()
-        } else {
-            "0".to_string()
-        }
-    } else {
-        let mut s = format!("{v:.6?}");
-        if s.contains('.') {
-            while s.ends_with('0') {
-                s.pop();
-            }
-            if s.ends_with('.') {
-                s.pop();
-            }
-        }
-        s
-    }
 }
 
 pub fn aggregation_operation_describe(op: i32) -> String {

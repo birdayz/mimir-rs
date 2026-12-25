@@ -256,8 +256,8 @@ pub fn histogram_error_to_annotation(
     emit: &EmitAnnotationFunc,
 ) -> Result<(), Error> {
     if err.kind == HistogramErrorKind::IncompatibleSchema {
-        emit(Box::new(|_, pos| {
-            annotations::new_mixed_exponential_custom_histograms_warning("", pos)
+        emit(Box::new(|metric_name, pos| {
+            annotations::new_mixed_exponential_custom_histograms_warning(metric_name, pos)
         }));
         Ok(())
     } else {
