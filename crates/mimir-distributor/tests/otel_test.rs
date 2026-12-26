@@ -732,3 +732,193 @@ fn test_otel_ct_zero_ingestion() {
         assert_eq!(ts.samples[0].timestamp_ms, 100_000);
     }
 }
+
+fn label_values(out: &otel::ConversionOutput, name: &str) -> Vec<String> {
+    out.timeseries
+        .iter()
+        .flat_map(|ts| &ts.timeseries.as_ref().unwrap().labels)
+        .filter(|l| l.name == name)
+        .map(|l| l.value.clone())
+        .collect()
+}
+
+// Upstream: prometheusremotewrite/helper.go uses strconv.FormatFloat(v, 'f', -1, 64).
+#[test]
+fn le_and_quantile_labels_are_formatted_like_go() {
+    let values = [
+        -0.0,
+        2f64.powi(-25),
+        0.1,
+        1.0,
+        101390447851464.0 + 0.125,
+        1e21,
+    ];
+    let want = [
+        "-0",
+        "0.000000029802322387695312",
+        "0.1",
+        "1",
+        "101390447851464.12",
+        "1000000000000000000000",
+    ];
+    let mut md = histogram_metrics();
+    let metrics = &mut md.resource_metrics[0].scope_metrics[0].metrics;
+    let Some(otel::otlp::MetricData::Histogram(h)) = &mut metrics[0].data else {
+        panic!("histogram expected");
+    };
+    h.data_points[0].explicit_bounds = values.to_vec();
+    h.data_points[0].bucket_counts = vec![0; values.len() + 1];
+    metrics.push(otel::otlp::Metric {
+        name: "summary".to_string(),
+        description: String::new(),
+        unit: String::new(),
+        metadata: vec![],
+        data: Some(otel::otlp::MetricData::Summary(otel::otlp::Summary {
+            data_points: vec![otel::otlp::SummaryDataPoint {
+                attributes: vec![],
+                start_time_unix_nano: 0,
+                time_unix_nano: 1_000_000_000,
+                count: 0,
+                sum: 0.0,
+                quantile_values: values
+                    .iter()
+                    .map(|q| otel::otlp::ValueAtQuantile {
+                        quantile: *q,
+                        value: 1.0,
+                    })
+                    .collect(),
+                flags: 0,
+            }],
+        })),
+    });
+    let out = otel_metrics_to_series_and_metadata(&md, &ConversionOptions::default());
+    assert_eq!(label_values(&out, "le")[..values.len()], want);
+    assert_eq!(label_values(&out, "quantile"), want);
+}
+
+fn any(value: otel::otlp::AnyValueValue) -> otel::otlp::AnyValue {
+    otel::otlp::AnyValue { value: Some(value) }
+}
+
+fn array(value: otel::otlp::AnyValueValue) -> otel::otlp::AnyValue {
+    any(otel::otlp::AnyValueValue::ArrayValue(
+        otel::otlp::ArrayValue {
+            values: vec![any(value)],
+        },
+    ))
+}
+
+// Upstream: pdata pcommon/value.go::float64AsString
+#[test]
+fn double_attributes_are_formatted_like_go() {
+    use otel::otlp::AnyValueValue::DoubleValue;
+    for (v, want) in [
+        (101390447851464.0 + 0.125, "101390447851464.12"),
+        (2f64.powi(-25), "2.9802322387695312e-8"),
+        (1e21, "1e+21"),
+        (-1.5e300, "-1.5e+300"),
+        (1e20, "100000000000000000000"),
+        (1e-6, "0.000001"),
+        (1e-7, "1e-7"),
+        (1e-10, "1e-10"),
+        (-0.0, "-0"),
+        (3.0, "3"),
+        (f64::NAN, "NaN"),
+        (f64::INFINITY, "Infinity"),
+        (f64::NEG_INFINITY, "-Infinity"),
+    ] {
+        assert_eq!(any(DoubleValue(v)).as_string(), want);
+    }
+}
+
+// Upstream: pdata pcommon/value.go::marshalJSONNoHTMLEscape
+#[test]
+fn doubles_in_array_attributes_are_encoded_like_go() {
+    use otel::otlp::AnyValueValue::DoubleValue;
+    for (v, want) in [
+        (1.0, "[1]"),
+        (-0.0, "[-0]"),
+        (1e-6, "[0.000001]"),
+        (1e16, "[10000000000000000]"),
+        (1e21, "[1e+21]"),
+        (2f64.powi(-25), "[2.9802322387695312e-8]"),
+    ] {
+        assert_eq!(array(DoubleValue(v)).as_string(), want);
+    }
+}
+
+#[test]
+fn array_and_map_attributes_with_nan_or_inf_are_dropped_like_go() {
+    use otel::otlp::AnyValueValue::{DoubleValue, KvlistValue};
+    let mut md = histogram_metrics();
+    let resource = md.resource_metrics[0].resource.as_mut().unwrap();
+    for (key, v) in [("nan", f64::NAN), ("inf", f64::INFINITY), ("one", 1.0)] {
+        let map = any(KvlistValue(otel::otlp::KeyValueList {
+            values: vec![otel::otlp::KeyValue {
+                key: "k".to_string(),
+                value: Some(array(DoubleValue(v))),
+            }],
+        }));
+        resource.attributes.push(otel::otlp::KeyValue {
+            key: key.to_string(),
+            value: Some(map),
+        });
+    }
+    let metrics = &mut md.resource_metrics[0].scope_metrics[0].metrics;
+    let Some(otel::otlp::MetricData::Histogram(h)) = &mut metrics[0].data else {
+        panic!("histogram expected");
+    };
+    h.data_points[0].attributes.push(otel::otlp::KeyValue {
+        key: "one".to_string(),
+        value: Some(array(DoubleValue(f64::NAN))),
+    });
+    let out = otel_metrics_to_series_and_metadata(
+        &md,
+        &ConversionOptions {
+            promote_resource_attributes: vec!["one".to_string()],
+            ..ConversionOptions::default()
+        },
+    );
+    assert_eq!(
+        label_values(&out, "one"),
+        vec![r#"{"k":[1]}"#; out.timeseries.len()]
+    );
+    assert!(label_values(&out, "nan").is_empty());
+    assert!(label_values(&out, "inf").is_empty());
+}
+
+#[test]
+fn strings_and_bytes_in_array_attributes_are_encoded_like_go() {
+    use otel::otlp::AnyValueValue::{BytesValue, StringValue};
+    assert_eq!(
+        array(StringValue(
+            "<&>\"\\\n\u{8}\u{1}\u{7f}\u{2028}\u{2029}".to_string()
+        ))
+        .as_string(),
+        "[\"<&>\\\"\\\\\\n\\b\\u0001\u{7f}\\u2028\\u2029\"]"
+    );
+    assert_eq!(array(BytesValue(vec![])).as_string(), "[null]");
+    assert_eq!(array(BytesValue(vec![255])).as_string(), r#"["/w=="]"#);
+}
+
+// Upstream: pdata internal/json/iterator.go::ReadFloat64, ReadBytes
+#[test]
+fn json_doubles_and_bytes_are_read_like_go() {
+    let md = otel::parse_otlp_json(
+        br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"h","histogram":{
+        "aggregationTemporality":2,"dataPoints":[{"timeUnixNano":"1000000000","count":"0",
+        "bucketCounts":["0","0","0"],"explicitBounds":[3.994404806917373e-11,999999999999999900000],
+        "attributes":[{"key":"bytes","value":{"bytesValue":"abcd"}}]}]}}]}]}]}"#,
+    )
+    .unwrap();
+    let out = otel_metrics_to_series_and_metadata(&md, &ConversionOptions::default());
+    assert_eq!(
+        label_values(&out, "le"),
+        [
+            "0.00000000003994404806917373",
+            "999999999999999900000",
+            "+Inf"
+        ]
+    );
+    assert!(label_values(&out, "bytes").iter().all(|v| v == "abcd"));
+}

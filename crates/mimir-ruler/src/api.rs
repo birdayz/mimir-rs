@@ -887,7 +887,7 @@ fn format_go_e(value: f64) -> String {
             "+Inf".into()
         };
     }
-    let formatted = format!("{value:e}");
+    let formatted = mimir_common::go_float::shortest_exp(value);
     let Some((mantissa, exponent)) = formatted.split_once('e') else {
         return formatted;
     };
@@ -1373,6 +1373,7 @@ mod alert_value_format_tests {
         assert_eq!(format_go_e(1e-9), "1e-09");
         assert_eq!(format_go_e(1e300), "1e+300");
         assert_eq!(format_go_e(123.456), "1.23456e+02");
+        assert_eq!(format_go_e(2f64.powi(-25)), "2.9802322387695312e-08");
         assert_eq!(format_go_e(f64::INFINITY), "+Inf");
         assert_eq!(format_go_e(f64::NEG_INFINITY), "-Inf");
         assert_eq!(format_go_e(f64::NAN), "NaN");

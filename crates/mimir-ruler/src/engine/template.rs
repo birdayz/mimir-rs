@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use mimir_common::go_time::go_float_to_i64;
 use thiserror::Error;
 
 use super::gofmt::{
@@ -2031,7 +2032,7 @@ impl State<'_> {
             "toDuration" => {
                 arity(1)?;
                 let v = convert_to_float(&a[0])?;
-                Ok(V::Duration((v * 1e9) as i64))
+                Ok(V::Duration(go_float_to_i64(v * 1e9)))
             }
             "now" => {
                 arity(0)?;
@@ -2135,7 +2136,7 @@ fn float_to_time(v: f64) -> Result<i64, CallErr> {
             format_float_v(v)
         )));
     }
-    let nanos = ts as i64;
+    let nanos = go_float_to_i64(ts);
     Ok((nanos / 1_000_000) * 1_000_000)
 }
 
@@ -2351,7 +2352,7 @@ fn humanize_duration(mut v: f64) -> String {
             sign = "-";
             v = -v;
         }
-        let duration = v as i64;
+        let duration = go_float_to_i64(v);
         let seconds = duration % 60;
         let minutes = (duration / 60) % 60;
         let hours = (duration / 60 / 60) % 24;
@@ -2421,7 +2422,7 @@ fn bad_verb(verb: char, v: &V) -> String {
 }
 
 fn sign_number(s: String, spec: &Spec) -> String {
-    if s.starts_with('-') {
+    if s.starts_with(['-', '+', ' ']) {
         return s;
     }
     if spec.plus {
@@ -2438,7 +2439,11 @@ fn format_one(verb: char, spec: &Spec, v: &V) -> String {
         'v' => match v {
             V::Float(f) => {
                 let s = format_float(*f, 'g', spec.prec.map(|p| p as i32).unwrap_or(-1));
-                pad(sign_number(strip_inf_sign(s, spec), spec), spec, true)
+                pad(
+                    sign_number(strip_inf_sign(s, spec), spec),
+                    spec,
+                    f.is_finite(),
+                )
             }
             V::Int(i) => pad(sign_number(i.to_string(), spec), spec, true),
             other => pad(fmt_v(other), spec, false),
@@ -2610,6 +2615,8 @@ fn sprintf(format: &str, args: &[V]) -> String {
             out.push('%');
             continue;
         }
+        // In %+v the plus is not a sign.
+        spec.plus &= verb != 'v';
         match args.get(argi) {
             Some(v) => {
                 out.push_str(&format_one(verb, &spec, v));
@@ -2683,6 +2690,32 @@ mod tests {
             "  2.0|x   |"
         );
         assert_eq!(expand(r#"{{ printf "%q" "a\"b" }}"#), r#""a\"b""#);
+        assert_eq!(
+            expand(r#"{{ printf "%+v %+.1f" $value $value }}"#),
+            "2 +2.0"
+        );
+    }
+
+    #[test]
+    fn infinity_and_overflow_follow_go() {
+        let expand = |text: &str, value: f64| {
+            let data = AlertTemplateData {
+                value,
+                ..Default::default()
+            };
+            expand_template(text, &data, "__alert_Test").unwrap()
+        };
+        assert_eq!(
+            expand(
+                r#"{{ printf "%+f|% f|%06v" $value $value $value }}"#,
+                f64::INFINITY
+            ),
+            "+Inf| Inf|  +Inf"
+        );
+        assert_eq!(
+            expand("{{ humanizeDuration $value }}", 1e21),
+            "-106751991167300d -15h -30m -8s"
+        );
     }
 
     #[test]

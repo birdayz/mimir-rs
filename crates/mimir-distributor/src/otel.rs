@@ -758,7 +758,7 @@ fn parse_any_value_json(value: &JsonValue) -> Result<otlp::AnyValue, String> {
             .unwrap_or_default();
         otlp::AnyValueValue::KvlistValue(otlp::KeyValueList { values })
     } else if let Some(v) = obj.get("bytesValue").and_then(JsonValue::as_str) {
-        otlp::AnyValueValue::BytesValue(decode_hex_or_base64(v))
+        otlp::AnyValueValue::BytesValue(decode_base64(v))
     } else {
         return Ok(otlp::AnyValue { value: None });
     };
@@ -944,63 +944,74 @@ impl otlp::AnyValue {
     pub fn as_string(&self) -> String {
         use otlp::AnyValueValue;
         match self.value.as_ref() {
-            None => String::new(),
+            None | Some(AnyValueValue::StringValueStrindex(_)) => String::new(),
             Some(AnyValueValue::StringValue(v)) => v.clone(),
             Some(AnyValueValue::BoolValue(v)) => v.to_string(),
             Some(AnyValueValue::IntValue(v)) => v.to_string(),
             Some(AnyValueValue::DoubleValue(v)) => go_float64_to_string(*v),
             Some(AnyValueValue::BytesValue(v)) => encode_base64(v),
-            Some(AnyValueValue::StringValueStrindex(v)) => v.to_string(),
-            Some(AnyValueValue::ArrayValue(v)) => {
-                let values: Vec<JsonValue> = v.values.iter().map(any_to_json).collect();
-                serde_json::to_string(&values).unwrap_or_default()
-            }
-            Some(AnyValueValue::KvlistValue(v)) => {
-                let mut map = JsonMap::new();
-                for kv in &v.values {
-                    map.insert(
-                        kv.key.clone(),
-                        kv.value
-                            .as_ref()
-                            .map(any_to_json)
-                            .unwrap_or(JsonValue::Null),
-                    );
-                }
-                serde_json::to_string(&map).unwrap_or_default()
+            Some(AnyValueValue::ArrayValue(_) | AnyValueValue::KvlistValue(_)) => {
+                let mut out = String::new();
+                // Go ignores the error for NaN and Inf and is left with an empty string.
+                push_json(&mut out, Some(self)).map_or_else(String::new, |()| out)
             }
         }
     }
 }
 
-fn any_to_json(value: &otlp::AnyValue) -> JsonValue {
+/// Go `marshalJSONNoHTMLEscape` in pdata's `pcommon/value.go`; `None` where `encoding/json` fails.
+fn push_json(out: &mut String, value: Option<&otlp::AnyValue>) -> Option<()> {
     use otlp::AnyValueValue;
-    match value.value.as_ref() {
-        None => JsonValue::Null,
-        Some(AnyValueValue::StringValue(v)) => JsonValue::String(v.clone()),
-        Some(AnyValueValue::BoolValue(v)) => JsonValue::Bool(*v),
-        Some(AnyValueValue::IntValue(v)) => JsonValue::Number((*v).into()),
-        Some(AnyValueValue::DoubleValue(v)) => serde_json::Number::from_f64(*v)
-            .map(JsonValue::Number)
-            .unwrap_or(JsonValue::Null),
-        Some(AnyValueValue::BytesValue(v)) => JsonValue::String(encode_base64(v)),
-        Some(AnyValueValue::StringValueStrindex(v)) => JsonValue::Number((*v).into()),
+    match value.and_then(|v| v.value.as_ref()) {
+        None | Some(AnyValueValue::StringValueStrindex(_)) => out.push_str("null"),
+        Some(AnyValueValue::StringValue(v)) => push_json_string(out, v),
+        Some(AnyValueValue::BoolValue(v)) => out.push_str(&v.to_string()),
+        Some(AnyValueValue::IntValue(v)) => out.push_str(&v.to_string()),
+        Some(AnyValueValue::DoubleValue(v)) => {
+            out.push_str(&mimir_common::logging::go_format_float_json(*v)?);
+        }
+        // Go's copy of empty bytes is a nil slice.
+        Some(AnyValueValue::BytesValue(v)) if v.is_empty() => out.push_str("null"),
+        Some(AnyValueValue::BytesValue(v)) => push_json_string(out, &encode_base64(v)),
         Some(AnyValueValue::ArrayValue(v)) => {
-            JsonValue::Array(v.values.iter().map(any_to_json).collect())
+            out.push('[');
+            for (i, value) in v.values.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json(out, Some(value))?;
+            }
+            out.push(']');
         }
         Some(AnyValueValue::KvlistValue(v)) => {
-            let mut map = JsonMap::new();
-            for kv in &v.values {
-                map.insert(
-                    kv.key.clone(),
-                    kv.value
-                        .as_ref()
-                        .map(any_to_json)
-                        .unwrap_or(JsonValue::Null),
-                );
+            let map: BTreeMap<&str, Option<&otlp::AnyValue>> = v
+                .values
+                .iter()
+                .map(|kv| (kv.key.as_str(), kv.value.as_ref()))
+                .collect();
+            out.push('{');
+            for (i, (key, value)) in map.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_string(out, key);
+                out.push(':');
+                push_json(out, value)?;
             }
-            JsonValue::Object(map)
+            out.push('}');
         }
     }
+    Some(())
+}
+
+/// `encoding/json` also escapes U+2028 and U+2029, `serde_json` does not.
+fn push_json_string(out: &mut String, value: &str) {
+    let quoted = JsonValue::from(value).to_string();
+    out.push_str(
+        &quoted
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
+    );
 }
 
 fn go_float64_to_string(v: f64) -> String {
@@ -1013,12 +1024,7 @@ fn go_float64_to_string(v: f64) -> String {
     if v == f64::NEG_INFINITY {
         return "-Infinity".to_string();
     }
-    let abs = v.abs();
-    if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
-        format!("{v:e}")
-    } else {
-        format!("{v}")
-    }
+    mimir_common::logging::go_format_float_json(v).unwrap_or_default()
 }
 
 fn attrs_to_map(attrs: &[otlp::KeyValue]) -> BTreeMap<String, String> {
@@ -2226,7 +2232,10 @@ fn create_attributes_from_map(
     }
     if !opts.promote_resource_attributes.is_empty() {
         for (name, value) in &resource.promoted {
-            builder.entry(name.clone()).or_insert_with(|| value.clone());
+            let existing = builder.entry(name.clone()).or_default();
+            if existing.is_empty() {
+                existing.clone_from(value);
+            }
         }
     }
     if !resource.job.is_empty() {
@@ -2256,8 +2265,10 @@ fn create_attributes_from_map(
         builder.insert(name, (*value).to_string());
     }
     Ok(PromLabels {
+        // Go's labels.Builder drops labels without a value.
         labels: builder
             .into_iter()
+            .filter(|(_, value)| !value.is_empty())
             .map(|(name, value)| PromLabel { name, value })
             .collect(),
     })
@@ -2658,10 +2669,8 @@ fn cleanup_unit(unit: &str) -> String {
     result.strip_prefix('_').unwrap_or(&result).to_string()
 }
 
+/// Go `strconv.FormatFloat(value, 'f', -1, 64)`.
 fn format_float(value: f64) -> String {
-    if value == 0.0 {
-        return "0".to_string();
-    }
     if value.is_nan() {
         return "NaN".to_string();
     }
@@ -2671,7 +2680,7 @@ fn format_float(value: f64) -> String {
     if value == f64::NEG_INFINITY {
         return "-Inf".to_string();
     }
-    format!("{value}")
+    mimir_common::go_float::shortest(value)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
