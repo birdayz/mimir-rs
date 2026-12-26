@@ -1911,6 +1911,7 @@ fn explained_by_map_order(
         }
         let name = format!("{MAP_ORDERED_METRIC}{n}");
         let mut restored = std::collections::BTreeSet::new();
+        let mut keeps_a_name = false;
         let returns_histograms = go.matrix.iter().any(|s| !s.hists.is_empty());
         // Names that are dropped at the end of the query are visible to the rest of it.
         let is_dropped_later = |s: &&XSeries| s.drop_name && s.metric.contains_key("__name__");
@@ -1965,6 +1966,7 @@ fn explained_by_map_order(
                     labels.insert("dropped_name".into(), original);
                 } else if !drop_name {
                     labels.insert("original_name".into(), original);
+                    keeps_a_name = true;
                 }
             }
             let mut stored = GenSeries {
@@ -1993,11 +1995,17 @@ fn explained_by_map_order(
         } else {
             name
         };
-        // Without a name to restore, this removes the one of the stored metric.
+        // Without a name to restore, this removes the one of the stored metric. It is left out if all
+        // names are dropped later: MQE undoes that for every series, also where the regex does not
+        // match (streamingpromql/operators/functions/label.go, LabelReplaceFactory).
         let names = if carries_names { "(.+)" } else { "(.*)" };
-        let replacement = format!(
-            r#"label_replace(label_replace({input}, "__name__", "$1", "original_name", "{names}"), "original_name", "", "", "")"#
-        );
+        let replacement = if carries_names && !keeps_a_name {
+            input
+        } else {
+            format!(
+                r#"label_replace(label_replace({input}, "__name__", "$1", "original_name", "{names}"), "original_name", "", "", "")"#
+            )
+        };
         if returns_histograms || carries_names {
             let stored = Q {
                 expr: replacement.clone(),
@@ -3785,6 +3793,45 @@ fn map_order_proof_carries_names_that_are_dropped_later() {
         let error = explain(&exprs[1], wrong).unwrap_err();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+/// Sweep seed 314090039303: `sort` keeps equal values in the map order of `bottomk`. In MQE,
+/// writing `__name__` with `label_replace` has no name dropped any more, also where nothing matches.
+#[test]
+fn map_order_proof_carries_names_on_mqe() {
+    oracle_bin_ready();
+    let mut series = Vec::new();
+    for job in ["a", "b", "c"] {
+        for inst in ["1", "2", "3", "4"] {
+            let mut s = GenSeries::new(&[("__name__", "g"), ("job", job), ("inst", inst)]);
+            for n in 0..4 {
+                s.floats.push((n * 60_000, (n as f64).to_bits()));
+            }
+            series.push(s);
+        }
+    }
+    let explain = |rust: RustEval| {
+        let q = Q {
+            expr: "sort(bottomk(1, quantile_over_time(1.5, g[3m])) by (job, inst))".into(),
+            start_ms: 180_000,
+            end_ms: 180_000,
+            step_ms: 60_000,
+            instant: true,
+            delayed: true,
+        };
+        explained_by_map_order("mimir", &series, &q, rust)
+    };
+    assert_eq!(Ok(()), explain(&rust_result));
+
+    let other_order = |engine: &str, q: &Q, series: &[GenSeries]| {
+        let mut r = rust_result(engine, q, series);
+        if q.expr.contains("sort(") {
+            r.vector.swap(0, 1);
+        }
+        r
+    };
+    let error = explain(&other_order).unwrap_err();
+    assert!(error.contains(" differs: "), "{error}");
 }
 
 /// Sweep seed 37460018546: without delayed name removal, the quantiles in `__name__` stay.
