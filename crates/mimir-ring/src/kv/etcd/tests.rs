@@ -819,8 +819,9 @@ async fn w22_watch_delete_parity_for_key_and_prefix() {
 }
 
 #[tokio::test]
-async fn rkw07_etcd_unary_request_times_out_on_blackholed_endpoint_and_fails_over() {
-    // Withhold a Range reply indefinitely, even though the HTTP/2 handshake succeeded.
+async fn rkw07_etcd_range_waits_on_an_endpoint_that_only_answers_keepalive() {
+    // Withhold a Range reply indefinitely, even though the HTTP/2 connection stays healthy. clientv3
+    // has no timeout of its own and no failover here: the caller's context ends the wait.
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
     let stalled = Peer::with_router(vec![], move |r| {
@@ -833,30 +834,16 @@ async fn rkw07_etcd_unary_request_times_out_on_blackholed_endpoint_and_fails_ove
         )
     })
     .await;
-    let good = Peer::tcp(vec![
-        Exchange::unary(RANGE, KEY, EMPTY),
-        Exchange::unary(RANGE, KEY, EMPTY),
-    ])
-    .await;
+    let other = Peer::tcp(vec![]).await;
     let cfg = EtcdConfig {
-        endpoints: vec![stalled.endpoint.clone(), good.endpoint.clone()],
+        endpoints: vec![stalled.endpoint.clone(), other.endpoint.clone()],
         dial_timeout: GoDuration::from_millis(250),
         ..Default::default()
     };
     let kv = EtcdKv::new(cfg, Arc::new(StringCodec)).unwrap();
-    for _ in 0..2 {
-        assert!(timeout(Duration::from_secs(5), kv.get("k"))
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none());
-    }
-    assert_eq!(
-        hits.load(Ordering::Relaxed),
-        1,
-        "must stick to healthy peer"
-    );
-    good.check();
+    assert!(timeout(Duration::from_secs(2), kv.get("k")).await.is_err());
+    assert_eq!(hits.load(Ordering::Relaxed), 1, "Range was replayed");
+    other.check();
 }
 
 #[tokio::test]

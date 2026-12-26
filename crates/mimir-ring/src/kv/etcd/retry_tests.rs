@@ -1,4 +1,5 @@
 //! Retry-budget and readiness regressions for go.etcd.io/etcd/client/v3/retry_interceptor.go.
+use super::super::transport::Link;
 use super::*;
 
 /// Exponential backoff short enough that retry loops finish within a test.
@@ -137,10 +138,10 @@ async fn stale_channel_invalidation_keeps_replacement() {
     let peer = Peer::tcp(vec![]).await;
     let rpc = Rpc::new(&peer.cfg()).unwrap();
     let transport = &rpc.peers[0];
-    let (a, _) = transport.channel().await.unwrap();
+    let (a, ..) = transport.channel().await.unwrap();
     assert_eq!(transport.channel().await.unwrap().0, a, "cached channel");
     transport.invalidate_channel(a);
-    let (b, _) = transport.channel().await.unwrap();
+    let (b, ..) = transport.channel().await.unwrap();
     assert_ne!(a, b);
     // A late failure reported against channel a must not evict channel b.
     transport.invalidate_channel(a);
@@ -311,7 +312,8 @@ async fn watch_reset_before_headers_reconnects_on_fresh_channel() {
     flaky.check();
 }
 
-/// Caches a channel whose tower buffer worker is gone, so `ready()` fails on it locally.
+/// Caches a channel whose tower buffer worker is gone, so `ready()` fails on it locally. Its link
+/// still looks ready: a closed one would be redialed first.
 fn poison_cached_channel(rpc: &mut Rpc, idx: usize) {
     rpc.peers[idx].clear_channel();
     let rpc = &*rpc;
@@ -321,7 +323,8 @@ fn poison_cached_channel(rpc: &mut Rpc, idx: usize) {
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(rpc.peers[idx].channel()).unwrap();
+            let (_, channel, _) = rt.block_on(rpc.peers[idx].channel()).unwrap();
+            rpc.peers[idx].install_channel(channel, Link::manual().1);
         })
         .join()
         .unwrap();
@@ -535,15 +538,13 @@ async fn final_dispatch_outcomes_are_not_sent_to_the_next_peer() {
     let mut rpc = Rpc::new(&cfg(&[&first.endpoint, &next.endpoint], 250)).unwrap();
     rpc.max_dispatched = 1;
     rpc.reconnect_backoff = FAST;
-    let err = timeout(
-        LIMIT,
+    // Unlike Authenticate, Range has no deadline of its own in clientv3: it ends with its caller.
+    timeout(
+        Duration::from_secs(2),
         rpc.raw_unary::<_, wire::RangeResponse>(RANGE, &range_request(), &None),
     )
     .await
-    .expect("range hung")
-    .expect_err("stalled Range succeeded");
-    assert_eq!(err.code(), Code::DeadlineExceeded);
-    assert_eq!(err.message(), "etcd request timed out");
+    .expect_err("Range did not wait for its caller");
     assert_eq!(hits.load(Ordering::Relaxed), 1);
     next.check();
 }
@@ -602,7 +603,7 @@ async fn authentication_ready_error_on_cached_channel_redials() {
     let peer = Peer::tcp(vec![Exchange::unary(AUTH, CREDS, TOKEN)]).await;
     let mut rpc = Rpc::new(&auth(cfg(&[&peer.endpoint], 2000))).unwrap();
     poison_cached_channel(&mut rpc, 0);
-    let (poisoned, _) = rpc.peers[0].channel().await.unwrap();
+    let (poisoned, ..) = rpc.peers[0].channel().await.unwrap();
     timeout(LIMIT, rpc.authenticate(&None))
         .await
         .expect("authenticate hung")
@@ -632,7 +633,8 @@ async fn authentication_ready_timeout_invalidates_channel_and_retries() {
     let mut holder = stuck.clone();
     holder.ready().await.unwrap();
     let _queued = holder.call(tonic::codegen::http::Request::new(tonic::body::empty_body()));
-    let hung = rpc.peers[0].install_channel(stuck);
+    let (_, link) = Link::manual();
+    let hung = rpc.peers[0].install_channel(stuck, link);
 
     timeout(LIMIT, rpc.authenticate(&None))
         .await
@@ -646,4 +648,301 @@ async fn authentication_ready_timeout_invalidates_channel_and_retries() {
     );
     assert_ne!(rpc.peers[0].channel().await.unwrap().0, hung);
     peer.check();
+}
+
+/// Completes the TCP connection and records what the client sends, but never answers.
+struct Silent {
+    endpoint: String,
+    connections: Arc<AtomicUsize>,
+    received: Arc<Mutex<Vec<Vec<u8>>>>,
+    script: Arc<Mutex<Script>>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+impl Silent {
+    /// The first `silent` connections stay without a SETTINGS frame; `close` ends them after the
+    /// client preface, like a server that rejects the client certificate with TLS 1.3.
+    async fn new(silent: usize, close: bool, steps: Vec<Exchange>) -> Self {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let script = Arc::new(Mutex::new(Script {
+            steps: steps.into(),
+            ..Default::default()
+        }));
+        let router = Script::router(script.clone());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_routes(router.into())
+                .serve_with_incoming(UnboundedReceiverStream::new(rx).map(Ok::<_, std::io::Error>))
+                .await
+                .unwrap();
+        });
+        let connections = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (count, seen) = (connections.clone(), received.clone());
+        let acceptor = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let i = count.fetch_add(1, Ordering::SeqCst);
+                if i >= silent {
+                    let _ = tx.send(sock);
+                    continue;
+                }
+                seen.lock().push(Vec::new());
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    while let Ok(n @ 1..) = sock.read(&mut buf).await {
+                        seen.lock()[i].extend_from_slice(&buf[..n]);
+                        if close {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            endpoint,
+            connections,
+            received,
+            script,
+            tasks: [acceptor, server],
+        }
+    }
+    /// Types of the HTTP/2 frames received after the 24-byte client preface.
+    fn frame_types(&self) -> Vec<u8> {
+        let mut types = Vec::new();
+        for bytes in self.received.lock().iter() {
+            let mut rest = bytes.get(24..).unwrap_or_default();
+            while rest.len() >= 9 {
+                types.push(rest[3]);
+                let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+                rest = rest.get(9 + len..).unwrap_or_default();
+            }
+        }
+        types
+    }
+    fn check(&self) {
+        let s = self.script.lock();
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert!(s.steps.is_empty(), "{} unused requests", s.steps.len());
+    }
+}
+impl Drop for Silent {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+// grpc-go sends nothing on a connection before the server's SETTINGS frame. An etcd that rejects
+// the client certificate never sends one, so the RPC waits for a ready connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_is_not_sent_before_the_server_accepts_the_connection() {
+    const HEADERS: u8 = 1;
+    const VALUE: &[u8] = b"\x12\x06\x0a\x01k\x2a\x01v";
+    for close in [false, true] {
+        let peer = Silent::new(3, close, vec![Exchange::unary(RANGE, KEY, VALUE)]).await;
+        let mut kv = EtcdKv::new(cfg(&[&peer.endpoint], 100), Arc::new(StringCodec)).unwrap();
+        native(&mut kv).reconnect_backoff = FAST;
+        // Waiting for a connection does not use up the dispatch budget.
+        native(&mut kv).max_dispatched = 1;
+        let value = timeout(LIMIT, kv.get("k"))
+            .await
+            .expect("range hung")
+            .expect("range failed instead of waiting for a ready connection")
+            .expect("missing key");
+        assert_eq!(*value.downcast::<String>().unwrap(), "v");
+        assert_eq!(peer.connections.load(Ordering::SeqCst), 4);
+        assert!(!peer.frame_types().contains(&HEADERS), "close {close}");
+        peer.check();
+    }
+}
+
+#[tokio::test]
+async fn range_waits_longer_than_the_dial_timeout_for_a_slow_answer() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let slow = Peer::with_router(vec![], move |r| {
+        r.layer(axum::middleware::from_fn(
+            move |req: Request, next: axum::middleware::Next| {
+                h.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    next.run(req).await
+                }
+            },
+        ))
+    })
+    .await;
+    slow.script.lock().steps = vec![Exchange::unary(RANGE, KEY, EMPTY)].into();
+    let kv = EtcdKv::new(cfg(&[&slow.endpoint], 100), Arc::new(StringCodec)).unwrap();
+    assert!(timeout(LIMIT, kv.get("k"))
+        .await
+        .expect("range hung")
+        .expect("slow Range failed")
+        .is_none());
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    slow.check();
+}
+
+// hyper can lose a request that is queued while its connection task ends: neither an answer nor an
+// error follows, and keepalive has no connection left to check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_lost_with_its_connection_is_retried() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let stalled = Peer::with_router(vec![], move |r| {
+        r.route(
+            RANGE,
+            post(move || {
+                h.fetch_add(1, Ordering::Relaxed);
+                async { std::future::pending::<()>().await }
+            }),
+        )
+    })
+    .await;
+    let good = Peer::tcp(vec![Exchange::unary(RANGE, KEY, EMPTY)]).await;
+    let mut rpc = Rpc::new(&cfg(&[&good.endpoint], 100)).unwrap();
+    rpc.reconnect_backoff = FAST;
+    let other = Rpc::new(&cfg(&[&stalled.endpoint], 100)).unwrap();
+    let (_, channel, _) = other.peers[0].channel().await.unwrap();
+    let (set_open, link) = Link::manual();
+    rpc.peers[0].install_channel(channel, link);
+    let request = range_request();
+    let call = rpc.raw_unary::<_, wire::RangeResponse>(RANGE, &request, &None);
+    let close = async {
+        while hits.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        set_open(false);
+    };
+    let (result, ()) = timeout(LIMIT, futures::future::join(call, close))
+        .await
+        .expect("lost Range hung");
+    result.expect("lost Range was not retried");
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    good.check();
+}
+
+/// Accepts one HTTP/2 connection, reports its first request and then stops serving the
+/// connection without closing it. Later connections reach the scripted server.
+async fn dead_after_first_request(
+    steps: Vec<Exchange>,
+) -> (String, Arc<AtomicUsize>, Arc<Mutex<Script>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let script = Arc::new(Mutex::new(Script {
+        steps: steps.into(),
+        ..Default::default()
+    }));
+    let router = Script::router(script.clone());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut dead = h2::server::handshake(sock).await.unwrap();
+        let _request = dead.accept().await.unwrap().unwrap();
+        seen.fetch_add(1, Ordering::Relaxed);
+        let incoming = stream::unfold(listener, |l| async {
+            let s = l.accept().await.map(|p| p.0);
+            Some((s, l))
+        });
+        Server::builder()
+            .add_routes(router.into())
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    (endpoint, requests, script)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keepalive_ends_the_wait_on_a_dead_connection() {
+    let (endpoint, requests, script) =
+        dead_after_first_request(vec![Exchange::unary(RANGE, KEY, EMPTY)]).await;
+    let mut rpc = Rpc::new(&cfg(&[&endpoint], 2000)).unwrap();
+    rpc.reconnect_backoff = FAST;
+    rpc.peers[0].set_keep_alive(Duration::from_millis(100), Duration::from_millis(300));
+    let start = tokio::time::Instant::now();
+    timeout(
+        LIMIT,
+        rpc.raw_unary::<_, wire::RangeResponse>(RANGE, &range_request(), &None),
+    )
+    .await
+    .expect("Range hung on a dead connection")
+    .expect("Range was not retried after keepalive failed");
+    // Well before the 4 s that a non-repeatable RPC may take.
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    let s = script.lock();
+    assert!(s.errors.is_empty() && s.steps.is_empty(), "{:?}", s.errors);
+}
+
+#[tokio::test]
+async fn dropping_a_waiting_range_cancels_it_on_the_server() {
+    struct Gone(Arc<AtomicUsize>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let (started, gone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (s, g) = (started.clone(), gone.clone());
+    let stalled = Peer::with_router(vec![], move |r| {
+        r.route(
+            RANGE,
+            post(move || {
+                s.fetch_add(1, Ordering::Relaxed);
+                let guard = Gone(g.clone());
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await
+                }
+            }),
+        )
+    })
+    .await;
+    let kv = EtcdKv::new(cfg(&[&stalled.endpoint], 100), Arc::new(StringCodec)).unwrap();
+    assert!(timeout(Duration::from_secs(1), kv.get("k")).await.is_err());
+    timeout(LIMIT, async {
+        while gone.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the server still works on a canceled Range");
+    assert_eq!(started.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn unanswered_mutation_times_out_and_is_not_replayed() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let stalled = Peer::with_router(vec![], move |r| {
+        r.layer(axum::middleware::from_fn(
+            move |req: Request, _: axum::middleware::Next| {
+                s.lock().push(req.uri().path().to_owned());
+                std::future::pending::<axum::response::Response>()
+            },
+        ))
+    })
+    .await;
+    let next = Peer::tcp(vec![]).await;
+    let kv = EtcdKv::new(
+        cfg(&[&stalled.endpoint, &next.endpoint], 100),
+        Arc::new(StringCodec),
+    )
+    .unwrap();
+    let delete = timeout(LIMIT, kv.delete("k")).await.expect("delete hung");
+    let txn = timeout(LIMIT, kv.compare_put("k", 0, b"v".to_vec()))
+        .await
+        .expect("txn hung");
+    for err in [delete.err(), txn.err()] {
+        let err = err.expect("unanswered mutation succeeded").to_string();
+        assert!(err.contains("etcd request timed out"), "{err}");
+    }
+    assert_eq!(*seen.lock(), [DELETE, TXN]);
+    next.check();
 }
