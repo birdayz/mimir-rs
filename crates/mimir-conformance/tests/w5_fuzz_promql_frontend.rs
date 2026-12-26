@@ -2048,8 +2048,22 @@ fn explained_by_map_order(
 /// first byte of every label name (labels_stringlabels.go, DropReserved), which panics on "".
 fn crashes_go_on_empty_label_name(q: &Q, go: &XResult) -> bool {
     go.error == "panic: runtime error: index out of range [0] with length 0"
-        && q.expr.contains("histogram_quantiles(")
-        && q.expr.contains(r#", "", "#)
+        && parse(&q.expr).is_ok_and(|expr| !empty_quantile_labels(&expr).is_empty())
+}
+
+fn empty_quantile_labels(expr: &mimir_promql::Expr) -> Vec<std::ops::Range<usize>> {
+    use mimir_promql::Expr;
+    let children = expr.children();
+    let mut found: Vec<_> = children.iter().flat_map(empty_quantile_labels).collect();
+    match (expr, children.get(1)) {
+        (Expr::Call(c), Some(Expr::StringLiteral(label)))
+            if c.func.name == "histogram_quantiles" && label.val.is_empty() =>
+        {
+            found.push(label.pos_range.start as usize..label.pos_range.end as usize);
+        }
+        _ => {}
+    }
+    found
 }
 
 /// What Go returns with "z" as the quantile label, as if that label had no name. The query keeps
@@ -2061,7 +2075,12 @@ fn go_result_for_empty_label_name(
     order: &Order,
 ) -> XResult {
     let mut named = q.clone();
-    named.expr = q.expr.replace(r#", "", "#, r#", "z","#);
+    let expr = parse(&q.expr).expect("Go evaluated this query");
+    for label in empty_quantile_labels(&expr) {
+        let with_separator = label.start..label.end + 2;
+        assert_eq!(r#""", "#, &q.expr[with_separator.clone()]);
+        named.expr.replace_range(with_separator, r#""z","#);
+    }
     let mut r = go_results(engine, series, std::slice::from_ref(&named)).remove(0);
     let metrics = r.vector.iter_mut().map(|s| &mut s.metric);
     for metric in metrics.chain(r.matrix.iter_mut().map(|s| &mut s.metric)) {
@@ -3236,6 +3255,7 @@ const MQE_REGRESSION_QUERIES: &[&str] = &[
     "histogram_quantiles(g, \"q\", 0.1, 0.1)",
     // Go panics on a label without a name when it drops the metric name.
     "histogram_quantiles(h, \"\", 0.5, 0.9)",
+    "histogram_quantiles(h, \"\", 0.5) or label_join(g, \"__name__\", \"\", \"nope\", \"job\")",
     "-scalar(g @ end())",
     "-(-scalar(g))",
     // Errors of right groups that only a fill modifier evaluates.
