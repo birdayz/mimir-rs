@@ -558,8 +558,25 @@ compactor:
                     .collect::<Vec<_>>()
             );
 
-            let (code, metrics) = get(&client, p.http, "/metrics").await;
-            assert_eq!(code, 200);
+            // cortex_compactor_meta_blocks_synced has no series before the first tenant is compacted.
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let metrics = loop {
+                let (code, metrics) = get(&client, p.http, "/metrics").await;
+                assert_eq!(code, 200);
+                if metrics
+                    .lines()
+                    .any(|l| l == "cortex_compactor_runs_completed_total 1")
+                {
+                    break metrics;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} did not complete a compaction run:\n{}",
+                    which.name(),
+                    proc.log()
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
             let names = metric_names(&metrics, &["cortex_compactor_"]);
             for expected in [
                 "cortex_compactor_runs_started_total",
