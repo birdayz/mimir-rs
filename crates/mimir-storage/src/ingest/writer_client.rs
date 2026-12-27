@@ -1249,7 +1249,7 @@ impl KafkaWriterClient {
 
     /// Coalesce the partition workers' metadata triggers like kgo's updateMetadataLoop.
     /// A failed dial may still see the dead leader during an election. Pace those
-    /// refreshes at the quick metadata retry interval, not once per failed partition.
+    /// ordinary triggers at MetadataMinAge (kgo metadata.go), not once per failed partition.
     async fn refresh_producer_metadata(&self, topic: &str, dial_failure: bool) {
         let requested = Instant::now();
         let gate = self
@@ -1264,7 +1264,7 @@ impl KafkaWriterClient {
                 return;
             }
             let interval = if dial_failure {
-                Duration::from_millis(250)
+                DEFAULT_METADATA_REFRESH_INTERVAL
             } else {
                 Duration::from_millis(10)
             };
@@ -1617,7 +1617,6 @@ impl KafkaWriterClient {
                         | ResponseError::UnknownLeaderEpoch
                         | ResponseError::NotController
                 ) | KafkaClientError::Io(_)
-                    | KafkaClientError::Dial(_)
                     | KafkaClientError::ConnectionClosed
                     | KafkaClientError::ChosenBrokerDead
                     | KafkaClientError::ConnectTimeout { .. }
@@ -1625,7 +1624,9 @@ impl KafkaWriterClient {
                     | KafkaClientError::UnknownBroker
                     | KafkaClientError::FirstReadEof(_)
             );
-            (is_unknown_tp, is_leader_or_io)
+            let refused = matches!(e, KafkaClientError::Dial(_))
+                && !super::kgo_retry::is_retryable_broker_err(e);
+            (is_unknown_tp, is_leader_or_io || refused)
         };
         let (mut is_unknown_tp, mut is_leader_or_io) = classify_err(&initial_err);
         let mut dial_failure = super::kgo_retry::is_any_dial_err(&initial_err);
@@ -3849,7 +3850,7 @@ mod tests {
             Arc::clone(&hits),
         )
         .await;
-        let client = cluster_test_client(seed, 10, 4);
+        let client = cluster_test_client(seed, 35, 4);
         client.inner.refresh_metadata(&["ingest"]).await.unwrap();
         assert_eq!(
             client.inner.cached_partition_leader_node("ingest", 0),
@@ -3863,14 +3864,14 @@ mod tests {
         assert!(lost.await.unwrap_err().is_cancelled());
         let started = Instant::now();
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(32),
             client.produce_sync(test_record(0, "during".into())),
         )
         .await
         .unwrap();
         assert_eq!(result, Ok(0));
         assert!(
-            started.elapsed() >= Duration::from_millis(500),
+            started.elapsed() >= DEFAULT_METADATA_REFRESH_INTERVAL * 2,
             "metadata retries spun"
         );
         assert_eq!(

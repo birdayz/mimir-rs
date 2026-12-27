@@ -2250,6 +2250,24 @@ async fn test_single_cluster_partition_reader_fetch_last_committed_offset() {
 async fn test_single_cluster_partition_reader_get_start_offset_retention_period_fallback() {
     const TOPIC: &str = "test-topic";
     const PARTITION_ID: i32 = 1;
+    use mimir_common::logging::{LogFormat, LogLevel, LogSink, TracingLogBridge};
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let sink = LogSink::new(
+        LogFormat::Logfmt,
+        LogLevel::Info,
+        Box::new(logs.reopen().unwrap()),
+    );
+    let _subscriber = tracing::subscriber::set_default(TracingLogBridge::new(Arc::new(sink)));
+    let assert_log = |level: &str, message: &str, fields: &str| {
+        let output = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(&format!("level={level} "))
+                    && line.contains(&format!("partition=1 msg=\"{message}\" {fields}"))),
+            "{output}"
+        );
+    };
 
     // 1. "uses retention period to calculate timestamp-based offset when file is missing"
     {
@@ -2310,23 +2328,29 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
         cluster.close();
     }
 
-    // 3. "clamps to partition start when timestamp lookup matches no record and resolves ahead of available records"
-    {
+    // 3. A repeated miss with a recent tail clamps to partition start. At the
+    // exact Kafka millisecond Go retries, but a cutoff just 1 ns later keeps the end.
+    for (delta_ns, expected, lookups) in [(0, (0, -1), 2), (1, (1, 0), 1)] {
         let cluster = FakeKafkaCluster::start(PARTITION_ID + 1, TOPIC).await;
-        for i in 0..5 {
-            produce_record_to_cluster(
-                &cluster,
-                TOPIC,
-                PARTITION_ID,
-                format!("record-{i}").as_bytes(),
-                Some(1),
-            );
-        }
-        *cluster.hooks.list_offsets.lock() = Some(Arc::new(|req| {
+        let tail_ms = now_ms() - 3_600_000;
+        cluster.produce_direct(
+            TOPIC,
+            PARTITION_ID,
+            None,
+            Some(Bytes::from_static(b"tail")),
+            vec![],
+            Some(tail_ms),
+        );
+        let observed = Arc::new(SyncMutex::new(Vec::new()));
+        let timestamps = Arc::clone(&observed);
+        *cluster.hooks.list_offsets.lock() = Some(Arc::new(move |req| {
+            let timestamps = Arc::clone(&timestamps);
             Box::pin(async move {
-                if req.topics[0].partitions[0].timestamp <= 0 {
+                let ts = req.topics[0].partitions[0].timestamp;
+                if ts <= 0 {
                     return HookAction::PassThrough;
                 }
+                timestamps.lock().push(ts);
                 let mut resp = ListOffsetsResponse::default();
                 let mut lt = ListOffsetsTopicResponse::default();
                 lt.name = TopicName(StrBytes::from_static_str(TOPIC));
@@ -2355,9 +2379,21 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
         .unwrap()
         .with_max_replay_period(Duration::from_secs(3600));
 
-        let (start_off, last_cons) = reader.get_start_offset().await.unwrap();
-        assert_eq!(start_off, 0);
-        assert_eq!(last_cons, -1);
+        let now = UNIX_EPOCH
+            + Duration::from_millis(tail_ms as u64 + 3_600_000)
+            + Duration::from_nanos(delta_ns);
+        let offsets = tokio::time::timeout(
+            Duration::from_secs(5),
+            reader.get_start_offset_with_clock(|| now),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(offsets, expected);
+        assert_eq!(*observed.lock(), vec![tail_ms; lookups]);
+        if delta_ns == 1 {
+            assert_log("warn", "file-based offset enforcement enabled but file missing or stale, replaying from max period", "max_replay_period=1h0m0s last_consumed_offset=0 start_offset=1 consumer_group=test-group");
+        }
         cluster.close();
     }
 
@@ -2546,6 +2582,11 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
         let (start_off, last_cons) = reader.get_start_offset().await.unwrap();
         assert_eq!(start_off, 43);
         assert_eq!(last_cons, 42);
+        assert_log(
+            "info",
+            "starting consumption from file-stored offset (enforcement enabled)",
+            "last_consumed_offset=42 start_offset=43 consumer_group=test-group",
+        );
         cluster.close();
     }
 
@@ -2578,6 +2619,7 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
         let (start_off, last_cons) = reader.get_start_offset().await.unwrap();
         assert!(start_off >= 2);
         assert!(last_cons == -1 || last_cons == start_off - 1);
+        assert_log("warn", "file-stored offset no longer exists for partition, resolving from max replay period or partition start", "file_offset=0 partition_start=2 consumer_group=test-group");
         cluster.close();
     }
 

@@ -1340,6 +1340,14 @@ impl SingleClusterPartitionReader {
 
     /// Resolves `(start_offset, last_consumed_offset)` for startup.
     pub async fn get_start_offset(&self) -> Result<(i64, i64), ReaderError> {
+        self.get_start_offset_with_clock(SystemTime::now).await
+    }
+
+    #[doc(hidden)]
+    pub async fn get_start_offset_with_clock(
+        &self,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<(i64, i64), ReaderError> {
         let topic = &self.kafka_cfg.topic;
         match self.kafka_cfg.consume_from_position_at_startup.as_str() {
             "start" => Ok((KAFKA_OFFSET_START, -1)),
@@ -1369,28 +1377,31 @@ impl SingleClusterPartitionReader {
                                 Ok(part_start) => {
                                     if file_offset >= part_start {
                                         info!(
+                                            partition = self.partition_id,
+                                            msg = "starting consumption from file-stored offset (enforcement enabled)",
                                             last_consumed_offset = file_offset,
                                             start_offset = file_offset + 1,
-                                            consumer_group = %self.consumer_group,
-                                            "starting consumption from file-stored offset (enforcement enabled)"
+                                            consumer_group = %self.consumer_group
                                         );
                                         return Ok((file_offset + 1, file_offset));
                                     }
                                     warn!(
+                                        partition = self.partition_id,
+                                        msg = "file-stored offset no longer exists for partition, resolving from max replay period or partition start",
                                         file_offset,
                                         partition_start = part_start,
-                                        consumer_group = %self.consumer_group,
-                                        "file-stored offset no longer exists for partition, resolving from max replay period or partition start"
+                                        consumer_group = %self.consumer_group
                                     );
                                 }
                                 Err(KafkaClientError::Broker(
                                     kafka_protocol::error::ResponseError::UnknownTopicOrPartition,
                                 )) => {
                                     warn!(
+                                        partition = self.partition_id,
+                                        msg = "file-stored offset no longer exists for partition, resolving from max replay period or partition start",
                                         file_offset,
                                         partition_start = 0,
-                                        consumer_group = %self.consumer_group,
-                                        "file-stored offset no longer exists for partition, resolving from max replay period or partition start"
+                                        consumer_group = %self.consumer_group
                                     );
                                 }
                                 Err(e) => return Err(e.into()),
@@ -1398,7 +1409,7 @@ impl SingleClusterPartitionReader {
                         }
                     }
 
-                    let cutoff = ReplayCutoff::new(SystemTime::now(), self.max_replay_period);
+                    let cutoff = ReplayCutoff::new(now(), self.max_replay_period);
                     if let Some((mut offset, matched)) = self
                         .fetch_first_offset_after_time(cutoff.unix_millis())
                         .await?
@@ -1409,11 +1420,12 @@ impl SingleClusterPartitionReader {
                                 .await?;
                         }
                         warn!(
+                            partition = self.partition_id,
+                            msg = "file-based offset enforcement enabled but file missing or stale, replaying from max period",
                             max_replay_period = %mimir_config::GoDuration::from_nanos(self.max_replay_period.as_nanos() as i64),
                             last_consumed_offset = offset - 1,
                             start_offset = offset,
-                            consumer_group = %self.consumer_group,
-                            "file-based offset enforcement enabled but file missing or stale, replaying from max period"
+                            consumer_group = %self.consumer_group
                         );
                         return Ok((offset, offset - 1));
                     }
