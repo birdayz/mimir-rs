@@ -2,7 +2,7 @@
 //!
 //! Ported from github.com/grafana/mimir/pkg/storage/ingest/writer_client.go
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -371,6 +371,8 @@ impl Drop for PartitionOrderGuard {
     }
 }
 
+type TopicRefresh = Arc<tokio::sync::Mutex<Option<Instant>>>;
+
 enum GateStop {
     TimedOut,
     Closed,
@@ -398,7 +400,7 @@ pub struct KafkaWriterClient {
     close_tx: watch::Sender<bool>,
     extended_metrics: Option<KafkaClientExtendedMetrics>,
     kprom_metrics: Option<Arc<KpromMetrics>>,
-    warmed_topics: SyncMutex<HashSet<String>>,
+    metadata_refreshes: SyncMutex<HashMap<String, TopicRefresh>>,
     #[cfg(test)]
     test_tracing: SyncMutex<Option<mimir_common::tracing::TracingRuntime>>,
 }
@@ -469,7 +471,7 @@ impl KafkaWriterClient {
             close_tx,
             extended_metrics,
             kprom_metrics,
-            warmed_topics: SyncMutex::new(HashSet::new()),
+            metadata_refreshes: SyncMutex::new(HashMap::new()),
             #[cfg(test)]
             test_tracing: SyncMutex::new(None),
         });
@@ -1161,11 +1163,9 @@ impl KafkaWriterClient {
             | KafkaClientError::UnknownController(_)
             | KafkaClientError::UnknownBroker
             | KafkaClientError::UnexpectedResponse(_) => true,
-            KafkaClientError::Dial(d) => matches!(
-                d.kind,
-                super::kgo_retry::DialErrorKind::TimedOut
-                    | super::kgo_retry::DialErrorKind::DnsTemporary
-            ),
+            // kgo sink.handleReqClientErr: unlike retrying on the same connection,
+            // a non-timeout dial failure can recover by moving to another leader.
+            KafkaClientError::Dial(_) => true,
             KafkaClientError::Sasl(_)
             | KafkaClientError::Config(_)
             | KafkaClientError::FirstReadEof(_)
@@ -1247,6 +1247,33 @@ impl KafkaWriterClient {
         }
     }
 
+    /// Coalesce the partition workers' metadata triggers like kgo's updateMetadataLoop.
+    /// A failed dial may still see the dead leader during an election. Pace those
+    /// refreshes at the quick metadata retry interval, not once per failed partition.
+    async fn refresh_producer_metadata(&self, topic: &str, dial_failure: bool) {
+        let requested = Instant::now();
+        let gate = self
+            .metadata_refreshes
+            .lock()
+            .entry(topic.to_owned())
+            .or_default()
+            .clone();
+        let mut last = gate.lock().await;
+        if let Some(at) = *last {
+            if at >= requested {
+                return;
+            }
+            let interval = if dial_failure {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(10)
+            };
+            tokio::time::sleep_until((at + interval).into()).await;
+        }
+        let _ = self.inner.refresh_metadata(&[topic]).await;
+        *last = Some(Instant::now());
+    }
+
     /// Resolves metadata for a cold topic off `dispatch_loop` WITHOUT holding any broker send
     /// permit so warm partitions on healthy brokers are never blocked and `close()` immediately
     /// fails locally held items (both singleton and multi-partition cold groups).
@@ -1260,8 +1287,7 @@ impl KafkaWriterClient {
             return;
         };
         let mut close_rx = this.close_tx.subscribe();
-        let topic_slice = [topic.as_str()];
-        let meta_fut = this.inner.refresh_metadata(&topic_slice);
+        let meta_fut = this.refresh_producer_metadata(&topic, false);
         tokio::pin!(meta_fut);
 
         loop {
@@ -1280,12 +1306,7 @@ impl KafkaWriterClient {
                 .unwrap();
             tokio::select! {
                 biased;
-                res = &mut meta_fut => {
-                    if res.is_ok() {
-                        this.warmed_topics.lock().insert(topic.clone());
-                    }
-                    break;
-                }
+                () = &mut meta_fut => break,
                 () = async { let _ = close_rx.wait_for(|c| *c).await; } => {
                     this.fail_coalesced_entries_closed(entries);
                     return;
@@ -1596,6 +1617,7 @@ impl KafkaWriterClient {
                         | ResponseError::UnknownLeaderEpoch
                         | ResponseError::NotController
                 ) | KafkaClientError::Io(_)
+                    | KafkaClientError::Dial(_)
                     | KafkaClientError::ConnectionClosed
                     | KafkaClientError::ChosenBrokerDead
                     | KafkaClientError::ConnectTimeout { .. }
@@ -1606,6 +1628,7 @@ impl KafkaWriterClient {
             (is_unknown_tp, is_leader_or_io)
         };
         let (mut is_unknown_tp, mut is_leader_or_io) = classify_err(&initial_err);
+        let mut dial_failure = super::kgo_retry::is_any_dial_err(&initial_err);
         let mut last_err: ProducerError = initial_err.into();
         let mut retry_backoff = Duration::from_millis(25);
         let mut close_rx = self.close_tx.subscribe();
@@ -1650,8 +1673,7 @@ impl KafkaWriterClient {
                     }
                     break;
                 }
-                let topic_slice = [topic.as_str()];
-                let meta_fut = self.inner.refresh_metadata(&topic_slice);
+                let meta_fut = self.refresh_producer_metadata(&topic, dial_failure);
                 tokio::pin!(meta_fut);
                 let closed_during_meta = tokio::select! {
                     biased;
@@ -1709,8 +1731,7 @@ impl KafkaWriterClient {
             let deadline = earliest_enqueue + self.write_timeout;
             let mut target_leader = self.inner.cached_partition_leader_node(&topic, partition);
             if target_leader.is_none() && !is_leader_or_io {
-                let topic_slice = [topic.as_str()];
-                let meta_fut = self.inner.refresh_metadata(&topic_slice);
+                let meta_fut = self.refresh_producer_metadata(&topic, dial_failure);
                 tokio::pin!(meta_fut);
                 let closed_during_meta = tokio::select! {
                     biased;
@@ -1787,8 +1808,7 @@ impl KafkaWriterClient {
                 // Leader moved while waiting for permit -> drop old broker's permit immediately!
                 drop(p);
                 if current_leader.is_none() {
-                    let topic_slice = [topic.as_str()];
-                    let meta_fut = self.inner.refresh_metadata(&topic_slice);
+                    let meta_fut = self.refresh_producer_metadata(&topic, false);
                     tokio::pin!(meta_fut);
                     let closed_during_meta = tokio::select! {
                         biased;
@@ -1880,6 +1900,7 @@ impl KafkaWriterClient {
                 Some(KafkaClientError::Broker(ResponseError::UnknownTopicOrPartition)) => {
                     is_unknown_tp = true;
                     is_leader_or_io = true;
+                    dial_failure = false;
                     last_err = ProducerError::Broker(ResponseError::UnknownTopicOrPartition);
                     retry_backoff = (retry_backoff * 2).min(Duration::from_millis(250));
                     let remaining = self
@@ -1905,6 +1926,7 @@ impl KafkaWriterClient {
                     let (u, l) = classify_err(&err);
                     is_unknown_tp = u;
                     is_leader_or_io = l;
+                    dial_failure = super::kgo_retry::is_any_dial_err(&err);
                     last_err = err.into();
                     if !retriable {
                         break;
@@ -2701,6 +2723,7 @@ mod tests {
     use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, StrBytes};
     use mimir_config::types::StringSliceCSV;
     use mimir_config::GoDuration;
+    use std::collections::HashSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -3343,11 +3366,11 @@ mod tests {
     }
 
     /// Mock Kafka cluster: one listener per broker node. A blackhole broker accepts TCP
-    /// connections but never answers any request (a stalled leader). `partition_leaders[p]` is the
+    /// connections but never answers any request (a stalled leader). `partition_leaders(round)[p]` is the
     /// node id leading partition `p`; every live broker serves metadata for the whole cluster.
     async fn spawn_cluster_mock_kafka(
         brokers: Vec<(TcpListener, bool)>,
-        partition_leaders: Vec<i32>,
+        partition_leaders: impl Fn(usize) -> Vec<i32> + Clone + Send + 'static,
         produced: Arc<SyncMutex<Vec<(i32, String)>>>,
         metadata_hits: Arc<AtomicUsize>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
@@ -3425,7 +3448,7 @@ mod tests {
                                     resp.encode(&mut out, ver).unwrap();
                                 }
                                 ApiKey::Metadata => {
-                                    metadata_hits.fetch_add(1, Ordering::SeqCst);
+                                    let round = metadata_hits.fetch_add(1, Ordering::SeqCst);
                                     let _ = MetadataRequest::decode(&mut buf, ver);
                                     let mut resp = MetadataResponse::default();
                                     for (node, port) in ports.iter().enumerate() {
@@ -3438,7 +3461,7 @@ mod tests {
                                     resp.controller_id = BrokerId(0);
                                     let mut mt = MetadataResponseTopic::default();
                                     mt.name = Some(TopicName(StrBytes::from_static_str("ingest")));
-                                    for (pid, leader) in leaders.iter().enumerate() {
+                                    for (pid, leader) in leaders(round).iter().enumerate() {
                                         let mut mp = MetadataResponsePartition::default();
                                         mp.partition_index = pid as i32;
                                         mp.leader_id = BrokerId(*leader);
@@ -3812,6 +3835,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refused_leader_dial_refreshes_stale_metadata_and_retries_the_same_record() {
+        let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seed = healthy.local_addr().unwrap();
+        let produced = Arc::new(SyncMutex::new(Vec::new()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut handles = spawn_cluster_mock_kafka(
+            vec![(healthy, false), (old_leader, true)],
+            // Initial load and two stale responses before the election completes.
+            |round| vec![if round < 3 { 1 } else { 0 }],
+            Arc::clone(&produced),
+            Arc::clone(&hits),
+        )
+        .await;
+        let client = cluster_test_client(seed, 10, 4);
+        client.inner.refresh_metadata(&["ingest"]).await.unwrap();
+        assert_eq!(
+            client.inner.cached_partition_leader_node("ingest", 0),
+            Some(1)
+        );
+
+        // Drop the listener before the first Produce connection: there is no
+        // NotLeader response (or existing socket EOF) to invalidate the cache.
+        let lost = handles.pop().unwrap();
+        lost.abort();
+        assert!(lost.await.unwrap_err().is_cancelled());
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.produce_sync(test_record(0, "during".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(0));
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "metadata retries spun"
+        );
+        assert_eq!(
+            client.inner.cached_partition_leader_node("ingest", 0),
+            Some(0)
+        );
+        assert_eq!(
+            client.produce_sync(test_record(0, "after".into())).await,
+            Ok(1)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            *produced.lock(),
+            vec![(0, "during".into()), (0, "after".into())]
+        );
+        client.close();
+        handles[0].abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stalled_leader_for_one_partition_does_not_block_healthy_partition() {
         let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3819,7 +3898,7 @@ mod tests {
         let produced = Arc::new(SyncMutex::new(Vec::new()));
         let handles = spawn_cluster_mock_kafka(
             vec![(healthy, false), (stalled, true)],
-            vec![1, 0],
+            |_| vec![1, 0],
             Arc::clone(&produced),
             Arc::new(AtomicUsize::new(0)),
         )
@@ -3866,7 +3945,7 @@ mod tests {
         let metadata_hits = Arc::new(AtomicUsize::new(0));
         let handles = spawn_cluster_mock_kafka(
             vec![(listener, false)],
-            vec![0, 0],
+            |_| vec![0, 0],
             Arc::clone(&produced),
             Arc::clone(&metadata_hits),
         )
