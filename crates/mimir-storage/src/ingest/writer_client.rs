@@ -1600,6 +1600,9 @@ impl KafkaWriterClient {
         let partition = entry.partition;
         let mut items = entry.items;
         let earliest_enqueue = entry.earliest_enqueue;
+        let refused_dial = |e: &KafkaClientError| {
+            super::kgo_retry::is_any_dial_err(e) && !super::kgo_retry::is_retryable_broker_err(e)
+        };
         let classify_err = |e: &KafkaClientError| -> (bool, bool) {
             let is_unknown_tp = matches!(
                 e,
@@ -1624,12 +1627,10 @@ impl KafkaWriterClient {
                     | KafkaClientError::UnknownBroker
                     | KafkaClientError::FirstReadEof(_)
             );
-            let refused = matches!(e, KafkaClientError::Dial(_))
-                && !super::kgo_retry::is_retryable_broker_err(e);
-            (is_unknown_tp, is_leader_or_io || refused)
+            (is_unknown_tp, is_leader_or_io || refused_dial(e))
         };
         let (mut is_unknown_tp, mut is_leader_or_io) = classify_err(&initial_err);
-        let mut dial_failure = super::kgo_retry::is_any_dial_err(&initial_err);
+        let mut dial_failure = refused_dial(&initial_err);
         let mut last_err: ProducerError = initial_err.into();
         let mut retry_backoff = Duration::from_millis(25);
         let mut close_rx = self.close_tx.subscribe();
@@ -1927,7 +1928,7 @@ impl KafkaWriterClient {
                     let (u, l) = classify_err(&err);
                     is_unknown_tp = u;
                     is_leader_or_io = l;
-                    dial_failure = super::kgo_retry::is_any_dial_err(&err);
+                    dial_failure = refused_dial(&err);
                     last_err = err.into();
                     if !retriable {
                         break;
