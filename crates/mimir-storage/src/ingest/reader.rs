@@ -896,6 +896,28 @@ pub struct SingleClusterPartitionReader {
     start_task: Mutex<Option<JoinHandle<Result<(), ReaderError>>>>,
 }
 
+/// Go sends cutoff.UnixMilli() to Kafka but compares the tail against the full time.Time.
+#[derive(Clone, Copy)]
+struct ReplayCutoff(i128);
+
+impl ReplayCutoff {
+    fn new(now: SystemTime, period: Duration) -> Self {
+        let now_ns = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self(now_ns as i128 - period.as_nanos() as i128)
+    }
+
+    fn unix_millis(self) -> i64 {
+        self.0.div_euclid(1_000_000) as i64
+    }
+
+    fn tail_predates_window(self, tail_ms: i64) -> bool {
+        i128::from(tail_ms) * 1_000_000 < self.0
+    }
+}
+
 impl SingleClusterPartitionReader {
     pub fn new(
         kafka_cfg: KafkaConfig,
@@ -1265,7 +1287,7 @@ impl SingleClusterPartitionReader {
 
     async fn resolve_offset_after_no_timestamp_match(
         &self,
-        cutoff_ms: i64,
+        cutoff: ReplayCutoff,
         resolved_end_offset: i64,
     ) -> Result<i64, ReaderError> {
         let partition_start = self.fetch_partition_start_offset().await?;
@@ -1281,11 +1303,13 @@ impl SingleClusterPartitionReader {
         let tail_ts = self
             .fetch_record_timestamp_at_offset(resolved_end_offset - 1)
             .await?;
-        if tail_ts < cutoff_ms {
+        if cutoff.tail_predates_window(tail_ts) {
             return Ok(resolved_end_offset);
         }
 
-        let Some((retry_offset, matched)) = self.fetch_first_offset_after_time(cutoff_ms).await?
+        let Some((retry_offset, matched)) = self
+            .fetch_first_offset_after_time(cutoff.unix_millis())
+            .await?
         else {
             return Err(ReaderError::OffsetReader(
                 "partition offset is unavailable when retrying timestamp lookup".to_string(),
@@ -1344,11 +1368,18 @@ impl SingleClusterPartitionReader {
                             {
                                 Ok(part_start) => {
                                     if file_offset >= part_start {
+                                        info!(
+                                            last_consumed_offset = file_offset,
+                                            start_offset = file_offset + 1,
+                                            consumer_group = %self.consumer_group,
+                                            "starting consumption from file-stored offset (enforcement enabled)"
+                                        );
                                         return Ok((file_offset + 1, file_offset));
                                     }
                                     warn!(
                                         file_offset,
-                                        part_start,
+                                        partition_start = part_start,
+                                        consumer_group = %self.consumer_group,
                                         "file-stored offset no longer exists for partition, resolving from max replay period or partition start"
                                     );
                                 }
@@ -1357,7 +1388,8 @@ impl SingleClusterPartitionReader {
                                 )) => {
                                     warn!(
                                         file_offset,
-                                        part_start = 0,
+                                        partition_start = 0,
+                                        consumer_group = %self.consumer_group,
                                         "file-stored offset no longer exists for partition, resolving from max replay period or partition start"
                                     );
                                 }
@@ -1366,19 +1398,23 @@ impl SingleClusterPartitionReader {
                         }
                     }
 
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as i64;
-                    let cutoff_ms = now_ms - self.max_replay_period.as_millis() as i64;
-                    if let Some((mut offset, matched)) =
-                        self.fetch_first_offset_after_time(cutoff_ms).await?
+                    let cutoff = ReplayCutoff::new(SystemTime::now(), self.max_replay_period);
+                    if let Some((mut offset, matched)) = self
+                        .fetch_first_offset_after_time(cutoff.unix_millis())
+                        .await?
                     {
                         if !matched {
                             offset = self
-                                .resolve_offset_after_no_timestamp_match(cutoff_ms, offset)
+                                .resolve_offset_after_no_timestamp_match(cutoff, offset)
                                 .await?;
                         }
+                        warn!(
+                            max_replay_period = %mimir_config::GoDuration::from_nanos(self.max_replay_period.as_nanos() as i64),
+                            last_consumed_offset = offset - 1,
+                            start_offset = offset,
+                            consumer_group = %self.consumer_group,
+                            "file-based offset enforcement enabled but file missing or stale, replaying from max period"
+                        );
                         return Ok((offset, offset - 1));
                     }
                     Ok((KAFKA_OFFSET_START, -1))
@@ -2954,6 +2990,17 @@ impl MultiClusterPartitionReader {
 mod tests {
     use super::*;
     use mimir_config::types::StringSliceCSV;
+
+    #[test]
+    fn replay_cutoff_rounds_only_for_kafka_timestamp_lookup() {
+        let now = UNIX_EPOCH + Duration::from_millis(100);
+        let cutoff = ReplayCutoff::new(now, Duration::from_nanos(1));
+        assert_eq!(cutoff.unix_millis(), 99);
+        assert!(cutoff.tail_predates_window(99));
+        assert!(!cutoff.tail_predates_window(100));
+        let exact = ReplayCutoff::new(now, Duration::from_millis(1));
+        assert!(!exact.tail_predates_window(99));
+    }
 
     #[test]
     fn consumer_group_matches_upstream_single_and_multi_cluster() {
