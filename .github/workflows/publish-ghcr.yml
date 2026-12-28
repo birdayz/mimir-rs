@@ -112,11 +112,16 @@ jobs:
           echo "amd64 digest: ${AMD64_DIGEST}"
           echo "arm64 digest: ${ARM64_DIGEST}"
           echo "build version: ${BUILD_VERSION}"
+          # A manually dispatched PR build must not move the production alias.
+          aliases=()
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            aliases+=(-t ghcr.io/birdayz/mimir-rs:main)
+          fi
           docker buildx imagetools create \
             -t "ghcr.io/birdayz/mimir-rs:${GITHUB_SHA}" \
             -t "ghcr.io/birdayz/mimir-rs:${SHORT_SHA}" \
             -t "ghcr.io/birdayz/mimir-rs:${BUILD_VERSION}" \
-            -t "ghcr.io/birdayz/mimir-rs:main" \
+            "${aliases[@]}" \
             "ghcr.io/birdayz/mimir-rs@${AMD64_DIGEST}" \
             "ghcr.io/birdayz/mimir-rs@${ARM64_DIGEST}"
           docker buildx imagetools inspect "ghcr.io/birdayz/mimir-rs:${BUILD_VERSION}"
