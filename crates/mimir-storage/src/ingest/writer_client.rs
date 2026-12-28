@@ -1771,10 +1771,7 @@ impl KafkaWriterClient {
             let deadline = earliest_enqueue + self.write_timeout;
             let mut target_leader = self.inner.cached_partition_leader_node(&topic, partition);
             if target_leader.is_none() && !is_leader_or_io {
-                let meta_fut = self.refresh_producer_metadata(
-                    &topic,
-                    respect_metadata_min_age.then_some((partition, attempted_leader)),
-                );
+                let meta_fut = self.refresh_producer_metadata(&topic, None);
                 tokio::pin!(meta_fut);
                 let closed_during_meta = tokio::select! {
                     biased;
@@ -3495,7 +3492,7 @@ mod tests {
                                 }
                                 ApiKey::Metadata => {
                                     let round = metadata_hits.fetch_add(1, Ordering::SeqCst);
-                                    let _ = MetadataRequest::decode(&mut buf, ver);
+                                    let req = MetadataRequest::decode(&mut buf, ver).unwrap();
                                     let mut resp = MetadataResponse::default();
                                     for (node, port) in ports.iter().enumerate() {
                                         let mut b = MetadataResponseBroker::default();
@@ -3506,7 +3503,7 @@ mod tests {
                                     }
                                     resp.controller_id = BrokerId(0);
                                     let mut mt = MetadataResponseTopic::default();
-                                    mt.name = Some(TopicName(StrBytes::from_static_str("ingest")));
+                                    mt.name = req.topics.and_then(|ts| ts.into_iter().next()).and_then(|t| t.name).or_else(||Some(TopicName(StrBytes::from_static_str("ingest"))));
                                     for (pid, leader) in leaders(round).iter().enumerate() {
                                         let mut mp = MetadataResponsePartition::default();
                                         mp.partition_index = pid as i32;
@@ -3988,6 +3985,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_topics_each_refresh_their_own_metadata() {
+        let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seed = healthy.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handles = spawn_cluster_mock_kafka(
+            vec![(healthy, false)],
+            None,
+            |_| vec![0],
+            Arc::default(),
+            Arc::clone(&hits),
+        )
+        .await;
+        let client = cluster_test_client(seed, 5, 4);
+        tokio::join!(
+            client.refresh_producer_metadata("ingest", None),
+            client.refresh_producer_metadata("other", None)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        for topic in ["ingest", "other"] {
+            assert_eq!(client.inner.cached_partition_leader_node(topic, 0), Some(0));
+            let mut record = test_record(0, topic.to_string());
+            record.topic = topic.into();
+            client.produce_sync(record).await.unwrap();
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        client.close();
+        handles[0].abort();
+    }
+
+    #[tokio::test]
     async fn transient_dials_retry_cached_leader_and_ordinary_wait_respects_deadline() {
         use super::super::kgo_retry::DialErrorKind;
         let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4013,6 +4040,13 @@ mod tests {
             );
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // The transport's dial deadline uses a distinct error. It requests an
+        // urgent refresh, not the ten-second ordinary dial cooldown.
+        let timeout = KafkaClientError::ConnectTimeout {
+            addr: "localhost:9092".into(),
+        };
+        assert_eq!(retry_test_record(&client, 0, 0, timeout).await, Ok(2));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         let expired = tokio::time::timeout(
             Duration::from_secs(4),
             retry_test_record(&client, 0, 0, test_dial(DialErrorKind::Refused)),
@@ -4020,7 +4054,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(expired, Err(ProducerError::RecordTimeout));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         client.close();
         handles[0].abort();
     }

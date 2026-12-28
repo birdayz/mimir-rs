@@ -1,5 +1,7 @@
 #[path = "upstream_storage_part2_helpers.rs"]
 mod helpers;
+#[path = "replay/boundary.rs"]
+mod replay;
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -2336,70 +2338,13 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
         // Subtract before truncating to Kafka milliseconds.
         (0, 1, -1, (0, -1), 2),
     ] {
-        let cluster = FakeKafkaCluster::start(PARTITION_ID + 1, TOPIC).await;
         let tail_ms = now_ms() - 3_600_000;
-        cluster.produce_direct(
-            TOPIC,
-            PARTITION_ID,
-            None,
-            Some(Bytes::from_static(b"tail")),
-            vec![],
-            Some(tail_ms),
-        );
-        let observed = Arc::new(SyncMutex::new(Vec::new()));
-        let timestamps = Arc::clone(&observed);
-        *cluster.hooks.list_offsets.lock() = Some(Arc::new(move |req| {
-            let timestamps = Arc::clone(&timestamps);
-            Box::pin(async move {
-                let ts = req.topics[0].partitions[0].timestamp;
-                if ts <= 0 {
-                    return HookAction::PassThrough;
-                }
-                timestamps.lock().push(ts);
-                let mut resp = ListOffsetsResponse::default();
-                let mut lt = ListOffsetsTopicResponse::default();
-                lt.name = TopicName(StrBytes::from_static_str(TOPIC));
-                let mut lp = ListOffsetsPartitionResponse::default();
-                lp.partition_index = PARTITION_ID;
-                lp.offset = -1;
-                lp.timestamp = -1;
-                lt.partitions = vec![lp];
-                resp.topics = vec![lt];
-                HookAction::Respond(resp)
-            })
-        }));
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = create_test_kafka_config(&cluster.addr, TOPIC);
-        cfg.consume_from_position_at_startup = "last-offset".to_string();
-        cfg.consumer_group_offset_commit_file_enforced = true;
-        let reader = SingleClusterPartitionReader::new(
-            cfg,
-            PARTITION_ID,
-            "test-group",
-            Some(dir.path().join("offset.json")),
-            TestConsumer::new(1),
-            None,
-        )
-        .unwrap()
-        .with_max_replay_period(Duration::from_secs(3600) + Duration::from_nanos(extra_period_ns));
-
-        let now = UNIX_EPOCH
-            + Duration::from_millis(tail_ms as u64 + 3_600_000)
-            + Duration::from_nanos(delta_ns);
-        let offsets = tokio::time::timeout(
-            Duration::from_secs(5),
-            reader.get_start_offset_with_clock(|| now),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let (offsets, observed) = replay::run(tail_ms, delta_ns, extra_period_ns).await;
         assert_eq!(offsets, expected);
-        assert_eq!(*observed.lock(), vec![tail_ms + lookup_shift_ms; lookups]);
+        assert_eq!(observed, vec![tail_ms + lookup_shift_ms; lookups]);
         if delta_ns == 1 {
             assert_log("warn", "file-based offset enforcement enabled but file missing or stale, replaying from max period", "max_replay_period=1h0m0s last_consumed_offset=0 start_offset=1 consumer_group=test-group");
         }
-        cluster.close();
     }
 
     // 4. "uses a recovered offset when retrying an inconsistent timestamp lookup"
