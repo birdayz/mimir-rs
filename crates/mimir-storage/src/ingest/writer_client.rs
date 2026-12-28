@@ -371,7 +371,11 @@ impl Drop for PartitionOrderGuard {
     }
 }
 
-type TopicRefresh = Arc<tokio::sync::Mutex<Option<Instant>>>;
+#[derive(Default)]
+struct TopicRefresh {
+    last: tokio::sync::Mutex<Option<Instant>>,
+    refreshed: Notify,
+}
 
 enum GateStop {
     TimedOut,
@@ -400,7 +404,7 @@ pub struct KafkaWriterClient {
     close_tx: watch::Sender<bool>,
     extended_metrics: Option<KafkaClientExtendedMetrics>,
     kprom_metrics: Option<Arc<KpromMetrics>>,
-    metadata_refreshes: SyncMutex<HashMap<String, TopicRefresh>>,
+    metadata_refreshes: SyncMutex<HashMap<String, Arc<TopicRefresh>>>,
     #[cfg(test)]
     test_tracing: SyncMutex<Option<mimir_common::tracing::TracingRuntime>>,
 }
@@ -1250,7 +1254,7 @@ impl KafkaWriterClient {
     /// Coalesce the partition workers' metadata triggers like kgo's updateMetadataLoop.
     /// A failed dial may still see the dead leader during an election. Pace those
     /// ordinary triggers at MetadataMinAge (kgo metadata.go), not once per failed partition.
-    async fn refresh_producer_metadata(&self, topic: &str, dial_failure: bool) {
+    async fn refresh_producer_metadata(&self, topic: &str, respect_metadata_min_age: bool) {
         let requested = Instant::now();
         let gate = self
             .metadata_refreshes
@@ -1258,20 +1262,35 @@ impl KafkaWriterClient {
             .entry(topic.to_owned())
             .or_default()
             .clone();
-        let mut last = gate.lock().await;
+        let interval = if respect_metadata_min_age {
+            DEFAULT_METADATA_REFRESH_INTERVAL
+        } else {
+            Duration::from_millis(10)
+        };
+        let mut last = gate.last.lock().await;
         if let Some(at) = *last {
             if at >= requested {
                 return;
             }
-            let interval = if dial_failure {
-                DEFAULT_METADATA_REFRESH_INTERVAL
-            } else {
-                Duration::from_millis(10)
-            };
-            tokio::time::sleep_until((at + interval).into()).await;
+            // As in kgo's prewait, an immediate trigger can interrupt the ordinary
+            // cooldown. Register before unlocking so we cannot miss its completion.
+            let until = at + interval;
+            if until > Instant::now() {
+                let refreshed = gate.refreshed.notified();
+                drop(last);
+                tokio::select! {
+                    _ = refreshed => return,
+                    _ = tokio::time::sleep_until(until.into()) => {},
+                }
+                last = gate.last.lock().await;
+                if *last != Some(at) {
+                    return;
+                }
+            }
         }
         let _ = self.inner.refresh_metadata(&[topic]).await;
         *last = Some(Instant::now());
+        gate.refreshed.notify_waiters();
     }
 
     /// Resolves metadata for a cold topic off `dispatch_loop` WITHOUT holding any broker send
@@ -1600,7 +1619,7 @@ impl KafkaWriterClient {
         let partition = entry.partition;
         let mut items = entry.items;
         let earliest_enqueue = entry.earliest_enqueue;
-        let refused_dial = |e: &KafkaClientError| {
+        let dial_requires_metadata_min_age = |e: &KafkaClientError| {
             super::kgo_retry::is_any_dial_err(e) && !super::kgo_retry::is_retryable_broker_err(e)
         };
         let classify_err = |e: &KafkaClientError| -> (bool, bool) {
@@ -1627,10 +1646,13 @@ impl KafkaWriterClient {
                     | KafkaClientError::UnknownBroker
                     | KafkaClientError::FirstReadEof(_)
             );
-            (is_unknown_tp, is_leader_or_io || refused_dial(e))
+            (
+                is_unknown_tp,
+                is_leader_or_io || dial_requires_metadata_min_age(e),
+            )
         };
         let (mut is_unknown_tp, mut is_leader_or_io) = classify_err(&initial_err);
-        let mut dial_failure = refused_dial(&initial_err);
+        let mut respect_metadata_min_age = dial_requires_metadata_min_age(&initial_err);
         let mut last_err: ProducerError = initial_err.into();
         let mut retry_backoff = Duration::from_millis(25);
         let mut close_rx = self.close_tx.subscribe();
@@ -1675,7 +1697,7 @@ impl KafkaWriterClient {
                     }
                     break;
                 }
-                let meta_fut = self.refresh_producer_metadata(&topic, dial_failure);
+                let meta_fut = self.refresh_producer_metadata(&topic, respect_metadata_min_age);
                 tokio::pin!(meta_fut);
                 let closed_during_meta = tokio::select! {
                     biased;
@@ -1733,7 +1755,7 @@ impl KafkaWriterClient {
             let deadline = earliest_enqueue + self.write_timeout;
             let mut target_leader = self.inner.cached_partition_leader_node(&topic, partition);
             if target_leader.is_none() && !is_leader_or_io {
-                let meta_fut = self.refresh_producer_metadata(&topic, dial_failure);
+                let meta_fut = self.refresh_producer_metadata(&topic, respect_metadata_min_age);
                 tokio::pin!(meta_fut);
                 let closed_during_meta = tokio::select! {
                     biased;
@@ -1902,7 +1924,7 @@ impl KafkaWriterClient {
                 Some(KafkaClientError::Broker(ResponseError::UnknownTopicOrPartition)) => {
                     is_unknown_tp = true;
                     is_leader_or_io = true;
-                    dial_failure = false;
+                    respect_metadata_min_age = false;
                     last_err = ProducerError::Broker(ResponseError::UnknownTopicOrPartition);
                     retry_backoff = (retry_backoff * 2).min(Duration::from_millis(250));
                     let remaining = self
@@ -1928,7 +1950,7 @@ impl KafkaWriterClient {
                     let (u, l) = classify_err(&err);
                     is_unknown_tp = u;
                     is_leader_or_io = l;
-                    dial_failure = refused_dial(&err);
+                    respect_metadata_min_age = dial_requires_metadata_min_age(&err);
                     last_err = err.into();
                     if !retriable {
                         break;
@@ -3834,6 +3856,136 @@ mod tests {
             value: Bytes::from(vec![b'x'; 24]),
             ..Default::default()
         }
+    }
+
+    // Inject the first wire error, then let the real partition retry path handle
+    // metadata, ordering, the next Produce request and its completion callback.
+    async fn retry_test_record(
+        client: &Arc<KafkaWriterClient>,
+        partition: i32,
+        err: KafkaClientError,
+    ) -> Result<i64, ProducerError> {
+        let record = test_record(partition, format!("p{partition}"));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let item = client
+            .prepare_enqueued_item(record, Box::new(move |_, result| tx.send(result).unwrap()))
+            .unwrap();
+        let key = (item.record.topic.clone(), partition);
+        let leader = client.inner.cached_partition_leader_node(&key.0, partition);
+        let guard = client
+            .try_begin_order_for_leader(&key, leader)
+            .unwrap_or_else(|_| panic!("partition busy"));
+        guard.mark_retrying();
+        let entry = CoalescedPartitionEntry {
+            topic: key.0,
+            partition,
+            earliest_enqueue: item.enqueued_at,
+            items: vec![item],
+        };
+        Arc::clone(client)
+            .retry_partition_batch(entry, guard, err)
+            .await;
+        rx.await.unwrap()
+    }
+
+    fn test_dial(kind: super::super::kgo_retry::DialErrorKind) -> KafkaClientError {
+        KafkaClientError::Dial(super::super::kgo_retry::DialError {
+            addr: "localhost:9092".into(),
+            kind,
+            source: std::io::Error::other("test dial"),
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrent_partition_retries_share_one_refresh_and_interrupt_cooldown() {
+        use super::super::kgo_retry::DialErrorKind;
+        for urgent in [false, true] {
+            let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let seed = healthy.local_addr().unwrap();
+            let produced = Arc::new(SyncMutex::new(Vec::new()));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let handles = spawn_cluster_mock_kafka(
+                vec![(healthy, false), (old, true)],
+                |round| vec![if round == 0 { 1 } else { 0 }; 2],
+                Arc::clone(&produced),
+                Arc::clone(&hits),
+            )
+            .await;
+            let client = cluster_test_client(seed, 5, 4);
+            if urgent {
+                client.refresh_producer_metadata("ingest", false).await;
+            } else {
+                client.inner.refresh_metadata(&["ingest"]).await.unwrap();
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            let mut first = std::pin::pin!(retry_test_record(
+                &client,
+                0,
+                test_dial(DialErrorKind::Refused)
+            ));
+            let second_err = if urgent {
+                KafkaClientError::Broker(ResponseError::NotLeaderOrFollower)
+            } else {
+                test_dial(DialErrorKind::Refused)
+            };
+            let mut second = std::pin::pin!(retry_test_record(&client, 1, second_err));
+            // On this single-thread runtime the mock cannot answer until we yield.
+            // First is either fetching or cooling down before the second trigger.
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            let results = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(first, second)
+            })
+            .await
+            .unwrap();
+            assert_eq!(results, (Ok(0), Ok(0)));
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            let mut records = produced.lock().clone();
+            records.sort();
+            assert_eq!(records, vec![(0, "p0".into()), (1, "p1".into())]);
+            client.close();
+            for handle in handles {
+                handle.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_dials_retry_cached_leader_and_ordinary_wait_respects_deadline() {
+        use super::super::kgo_retry::DialErrorKind;
+        let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seed = healthy.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handles = spawn_cluster_mock_kafka(
+            vec![(healthy, false)],
+            |_| vec![0],
+            Arc::default(),
+            Arc::clone(&hits),
+        )
+        .await;
+        let client = cluster_test_client(seed, 1, 4);
+        client.refresh_producer_metadata("ingest", false).await;
+        for (offset, kind) in [DialErrorKind::TimedOut, DialErrorKind::DnsTemporary]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                retry_test_record(&client, 0, test_dial(kind)).await,
+                Ok(offset as i64)
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let expired = tokio::time::timeout(
+            Duration::from_secs(4),
+            retry_test_record(&client, 0, test_dial(DialErrorKind::Refused)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expired, Err(ProducerError::RecordTimeout));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        client.close();
+        handles[0].abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

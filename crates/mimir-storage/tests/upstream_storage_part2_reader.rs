@@ -2568,6 +2568,7 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
         let mut cfg = create_test_kafka_config(&cluster.addr, TOPIC);
         cfg.consume_from_position_at_startup = "last-offset".to_string();
         cfg.consumer_group_offset_commit_file_enforced = true;
+        cfg.last_produced_offset_retry_timeout = GoDuration::from_millis(100);
         let reader = SingleClusterPartitionReader::new(
             cfg,
             PARTITION_ID,
@@ -2587,6 +2588,28 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
             "starting consumption from file-stored offset (enforcement enabled)",
             "last_consumed_offset=42 start_offset=43 consumer_group=test-group",
         );
+
+        // If Kafka no longer knows the partition during checkpoint validation,
+        // report the stale checkpoint and resolve the replay offset by time.
+        produce_record_to_cluster(&cluster, TOPIC, PARTITION_ID, b"recent", None);
+        *cluster.hooks.list_offsets.lock() = Some(Arc::new(|req| {
+            Box::pin(async move {
+                if req.topics[0].partitions[0].timestamp != KAFKA_OFFSET_START {
+                    return HookAction::PassThrough;
+                }
+                let mut part = ListOffsetsPartitionResponse::default();
+                part.partition_index = PARTITION_ID;
+                part.error_code = ResponseError::UnknownTopicOrPartition.code();
+                let mut topic = ListOffsetsTopicResponse::default();
+                topic.name = TopicName(StrBytes::from_static_str(TOPIC));
+                topic.partitions = vec![part];
+                let mut resp = ListOffsetsResponse::default();
+                resp.topics = vec![topic];
+                HookAction::Respond(resp)
+            })
+        }));
+        assert_eq!(reader.get_start_offset().await.unwrap(), (0, -1));
+        assert_log("warn", "file-stored offset no longer exists for partition, resolving from max replay period or partition start", "file_offset=42 partition_start=0 consumer_group=test-group");
         cluster.close();
     }
 
