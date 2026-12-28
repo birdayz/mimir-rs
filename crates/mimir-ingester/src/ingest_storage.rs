@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,8 @@ use mimir_config::KafkaConfig;
 use mimir_proto::cortexpb::{self, ErrorCause};
 use mimir_proto::ringpb::PartitionRingDesc;
 use mimir_proto::zerocopy::{
-    decode_rw2_stream, BorrowedMetadata, DecodeOptions, Rw2ResolvedScratch, WriteRequestScratch,
+    decode_rw2_stream_with_limit, BorrowedMetadata, DecodeError, DecodeOptions, Rw2ResolvedScratch,
+    WriteRequestScratch, DEFAULT_MAX_RW2_LABEL_BYTES,
 };
 use mimir_ring::partition_ring::PartitionRingWatcherDelegate;
 use mimir_storage::ingest::version::{deserialize_record_content, parse_record_version};
@@ -216,6 +218,25 @@ impl Drop for TrackedBufferGuard {
     }
 }
 
+// Kafka fetch limits are on compressed bytes. Bound the uncompressed input and
+// the decoded working set separately: RW2 symbols can expand many times over.
+struct ReplayLimits {
+    payload_bytes: usize,
+    decoded_bytes: usize,
+    single_rw2_label_bytes: usize,
+}
+
+const REPLAY_LIMITS: ReplayLimits = ReplayLimits {
+    payload_bytes: 8 << 20,
+    decoded_bytes: 64 << 20,
+    single_rw2_label_bytes: DEFAULT_MAX_RW2_LABEL_BYTES,
+};
+
+enum BatchOutcome {
+    Consumed,
+    Split,
+}
+
 struct WorkerArena {
     wr_scratch: WriteRequestScratch,
     rw2_resolved: Rw2ResolvedScratch,
@@ -405,6 +426,21 @@ impl WorkerArena {
     }
 
     #[inline]
+    fn decoded_bytes(&mut self) -> usize {
+        self.label_bytes_arena.len()
+            + self.samples_arena.len() * size_of::<cortexpb::Sample>()
+            + self.exemplars_arena.len() * size_of::<crate::push::ConvertedExemplarResult>()
+            + self.total_series * size_of::<ShardSeriesItem>()
+            + self
+                .histograms_buckets
+                .iter_mut()
+                .map(|b| b.get_mut().len() * size_of::<ConvertedHistogram>())
+                .sum::<usize>()
+            + self.metadata.bytes.len()
+            + self.metadata.total * size_of::<ShardMetadataItem>()
+    }
+
+    #[inline]
     fn label_bytes_slice(&self, start: usize, len: usize) -> &[u8] {
         &self.label_bytes_arena[start..start + len]
     }
@@ -430,7 +466,7 @@ impl Drop for ArenaPoolGuard<'_> {
                 }
             }
             a.exemplars_arena.clear();
-            a.wr_scratch.clear();
+            a.wr_scratch.clear_or_shrink(1024 * 1024);
             for b in &mut a.shard_buckets {
                 b.clear();
                 if b.capacity() > 2048 {
@@ -573,10 +609,53 @@ impl IngesterShardedBatchConsumer {
     }
 
     pub fn consume_records_sync(&self, records: &[FetchedRecord]) -> Result<(), String> {
-        if records.is_empty() {
-            return Ok(());
-        }
+        self.consume_bounded(records, &REPLAY_LIMITS)
+    }
 
+    fn consume_bounded(
+        &self,
+        mut records: &[FetchedRecord],
+        limits: &ReplayLimits,
+    ) -> Result<(), String> {
+        // Finish each prefix (including all shard flushes) before admitting the next.
+        // A failed prefix fails the entire fetch, so the reader cannot commit past it.
+        const MAX_RECORDS: usize = 4096;
+        let mut window = MAX_RECORDS;
+        while !records.is_empty() {
+            let mut remaining = limits.payload_bytes;
+            let mut count = 0;
+            for rec in records.iter().take(window) {
+                let Some(next) = remaining.checked_sub(rec.value.len() + rec.key.len()) else {
+                    break;
+                };
+                remaining = next;
+                count += 1;
+            }
+            // A record cannot be split. Decode outliers alone under the codec's normal cap.
+            let count = count.max(1);
+            match self.consume_batch(&records[..count], limits)? {
+                BatchOutcome::Consumed => {
+                    records = &records[count..];
+                    // Probe gradually to avoid repeatedly decoding an oversized window.
+                    window = (window + window.div_ceil(8)).min(MAX_RECORDS);
+                }
+                BatchOutcome::Split if count > 1 => window = count / 2,
+                BatchOutcome::Split => {
+                    return Err(format!(
+                        "ingest worker arena limit exceeded at offset {}",
+                        records[0].offset
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_batch(
+        &self,
+        records: &[FetchedRecord],
+        limits: &ReplayLimits,
+    ) -> Result<BatchOutcome, String> {
         // Map each record to a deduplicated tenant index + accumulate bytes per tenant for metrics.
         let mut tenants: SmallVec<[String; 4]> = SmallVec::new();
         let mut tenant_bytes: SmallVec<[usize; 4]> = SmallVec::new();
@@ -708,34 +787,49 @@ impl IngesterShardedBatchConsumer {
         let batch_started = Instant::now();
         let ref_leaks_tracker = self.ingester.ref_leaks_tracker();
 
+        let split = AtomicBool::new(false);
+        let worker_budget = limits.decoded_bytes / num_workers;
         // Phase A: parallel decode + metadata + single xxh64 hash + shard bucketing.
         let decode_worker = |worker_idx: usize,
                              rec_offset_start: usize,
                              slice: &[FetchedRecord],
                              tids: &[u32],
                              arena: &mut WorkerArena| {
-            let WorkerArena {
-                wr_scratch,
-                rw2_resolved,
-                label_bytes_arena,
-                samples_arena,
-                histograms_buckets,
-                exemplars_arena,
-                shard_buckets,
-                metadata,
-                trace_ids,
-                tenant_key_errors,
-                decoded_pushers,
-                seq_empty_records,
-                tracked_buffers,
-                total_series,
-            } = arena;
             let propagators = mimir_common::tracing::PropagatorSet::tracecontext_only();
             let topic_name = &self.kafka_cfg.topic;
             let mut tmp_ex: Vec<crate::push::ConvertedExemplarResult> = Vec::new();
             let mut bucket_bases = [0usize; 16];
             let mut hist_bucket_bases = [0usize; 16];
             for (local_i, rec) in slice.iter().enumerate() {
+                if split.load(Ordering::Relaxed) {
+                    return;
+                }
+                let label_budget = if records.len() == 1 {
+                    limits.single_rw2_label_bytes
+                } else {
+                    let remaining = worker_budget.saturating_sub(arena.decoded_bytes());
+                    if remaining == 0 {
+                        split.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    remaining.min(limits.single_rw2_label_bytes)
+                };
+                let WorkerArena {
+                    wr_scratch,
+                    rw2_resolved,
+                    label_bytes_arena,
+                    samples_arena,
+                    histograms_buckets,
+                    exemplars_arena,
+                    shard_buckets,
+                    metadata,
+                    trace_ids,
+                    tenant_key_errors,
+                    decoded_pushers,
+                    seq_empty_records,
+                    tracked_buffers,
+                    total_series,
+                } = arena;
                 let rec_seq = (rec_offset_start + local_i) as u32;
                 let tenant_idx = tids[local_i];
                 let bad_tenant_key = tenants[tenant_idx as usize].is_empty()
@@ -758,7 +852,7 @@ impl IngesterShardedBatchConsumer {
                         let samples_base = samples_arena.len();
                         let mut rec_metadata: Vec<BorrowedMetadata<'_>> = Vec::new();
                         let mut rec_series_count = 0usize;
-                        let stream_res = decode_rw2_stream(
+                        let stream_res = decode_rw2_stream_with_limit(
                             &rec.value,
                             DecodeOptions::kafka_v2(),
                             wr_scratch,
@@ -766,12 +860,17 @@ impl IngesterShardedBatchConsumer {
                             label_bytes_arena,
                             samples_arena,
                             &mut rec_metadata,
+                            label_budget,
                             |_| {
                                 rec_series_count += 1;
                             },
                         );
                         label_bytes_arena.truncate(label_bytes_base);
                         samples_arena.truncate(samples_base);
+                        if matches!(stream_res, Err(DecodeError::LabelArenaLimitExceeded { .. })) {
+                            split.store(true, Ordering::Relaxed);
+                            return;
+                        }
                         match stream_res {
                             Ok(hdr) => {
                                 let norm_src = norm_source_i32(hdr.source);
@@ -913,7 +1012,7 @@ impl IngesterShardedBatchConsumer {
                     // Exemplars are always unmarshalled and retained during decode, matching Go:
                     // only the distributor sets `SkipUnmarshalingExemplars`, and
                     // `max_global_exemplars_per_user > 0` is checked at exemplar append time.
-                    let stream_res = decode_rw2_stream(
+                    let stream_res = decode_rw2_stream_with_limit(
                         &rec.value,
                         DecodeOptions::kafka_v2(),
                         wr_scratch,
@@ -921,6 +1020,7 @@ impl IngesterShardedBatchConsumer {
                         label_bytes_arena,
                         samples_arena,
                         &mut rec_metadata,
+                        label_budget,
                         |ts| {
                             rec_series_count += 1;
                             let label_bytes_start = ts.label_bytes_range.start;
@@ -1013,23 +1113,11 @@ impl IngesterShardedBatchConsumer {
                         },
                     );
 
-                    if arena_overflow {
-                        error!(
-                            "ingest batch worker arena exceeded u32::MAX bytes; skipping record"
-                        );
-                        label_bytes_arena.truncate(label_bytes_base);
-                        samples_arena.truncate(samples_base);
-                        exemplars_arena.truncate(ex_base);
-                        for s_idx in 0..num_shards {
-                            shard_buckets[s_idx].truncate(bucket_bases[s_idx]);
-                            histograms_buckets[s_idx]
-                                .get_mut()
-                                .truncate(hist_bucket_bases[s_idx]);
-                        }
-                        *total_series = total_series_base;
-                        drop(rec_metadata);
-                        wr_scratch.clear();
-                        continue;
+                    if arena_overflow
+                        || matches!(stream_res, Err(DecodeError::LabelArenaLimitExceeded { .. }))
+                    {
+                        split.store(true, Ordering::Relaxed);
+                        return;
                     }
 
                     match stream_res {
@@ -1342,8 +1430,8 @@ impl IngesterShardedBatchConsumer {
                         ))
                     })(
                     ) else {
-                        label_encode_err = Some("worker arena exceeded u32::MAX bytes".to_string());
-                        break;
+                        split.store(true, Ordering::Relaxed);
+                        return;
                     };
                     rec_first_shard.get_or_insert(shard);
                     shard_buckets[shard].push(ShardSeriesItem {
@@ -1451,6 +1539,18 @@ impl IngesterShardedBatchConsumer {
                     arena,
                 );
             });
+        }
+
+        // No shard has been pushed yet. Drop every worker's scratch before
+        // retrying a smaller prefix, never treating resource limits as bad data.
+        if split.into_inner()
+            || (records.len() > 1
+                && pool_guard
+                    .arenas
+                    .iter_mut()
+                    .any(|a| a.decoded_bytes() > worker_budget))
+        {
+            return Ok(BatchOutcome::Split);
         }
 
         struct ParallelPusherMetricsGuard<'a> {
@@ -1567,7 +1667,7 @@ impl IngesterShardedBatchConsumer {
         };
 
         if total_series == 0 && total_metadata == 0 && seq_empty_records.is_empty() {
-            return Ok(());
+            return Ok(BatchOutcome::Consumed);
         }
 
         // Phase B: parallel shard ingestion across `num_shards` threads.
@@ -2052,7 +2152,7 @@ impl IngesterShardedBatchConsumer {
 
         match first_err {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => Ok(BatchOutcome::Consumed),
         }
     }
 }
@@ -2437,6 +2537,126 @@ mod consumer_tests {
                     .map(|m| m.get_histogram().get_sample_count())
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn replay_splits_expanded_arenas_before_pushing_any_shard() {
+        for version in [RecordVersion::V1, RecordVersion::V2] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ing = running_ingester(tmp.path());
+            let reg = prometheus::Registry::new();
+            let c = consumer(&ing, &reg);
+            let mut batch = Vec::new();
+            for i in 0..5 {
+                let mut ts = series(&format!("wide_{i}"));
+                for j in 0..50 {
+                    ts.labels.push(cortexpb::LabelPair::from_strs(
+                        format!("label_{j:02}"),
+                        "a_long_repeated_symbol_shared_across_the_whole_record",
+                    ));
+                }
+                let req = cortexpb::WriteRequest {
+                    timeseries: vec![ts],
+                    ..Default::default()
+                };
+                batch.extend(records(version, "wide", &req, i));
+            }
+            // One decoded series fits, two do not. In v2 the repeated symbol
+            // makes the wire representation much smaller than the label bytes.
+            let limits = ReplayLimits {
+                decoded_bytes: 4096,
+                ..REPLAY_LIMITS
+            };
+            assert!(matches!(
+                c.consume_batch(&batch, &limits).unwrap(),
+                BatchOutcome::Split
+            ));
+            assert!(ing.get_tsdb("wide").is_none());
+            c.consume_bounded(&batch, &limits).unwrap();
+            assert_eq!(ing.get_tsdb("wide").unwrap().db.head().num_series(), 5);
+            assert_eq!(processing_count(&reg, "timeseries"), 5);
+        }
+    }
+
+    // 2,700 records expand to >4 GiB of stringlabels while retaining only the
+    // symbolised wire bytes in the fixture. The default still crosses a window.
+    #[test]
+    fn replay_wide_rw2_series_in_order() {
+        const SERIES_PER_RECORD: usize = 64;
+        let count = std::env::var("MIMIR_REPLAY_TEST_RECORDS")
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(48);
+        let tmp = tempfile::tempdir().unwrap();
+        let ing = running_ingester(tmp.path());
+        let reg = prometheus::Registry::new();
+        let c = consumer(&ing, &reg);
+        let mut ts = series("wide_rw2");
+        let symbol = "x".repeat(512);
+        for j in 0..50 {
+            ts.labels.push(cortexpb::LabelPair::from_strs(
+                format!("label_{j:02}"),
+                &symbol,
+            ));
+        }
+        let mut req = cortexpb::WriteRequest {
+            timeseries: vec![ts; SERIES_PER_RECORD],
+            ..Default::default()
+        };
+        let end = now_ms();
+        let start = end - (count * SERIES_PER_RECORD) as i64;
+        let mut batch = Vec::with_capacity(count);
+        for i in 0..count {
+            for (j, ts) in req.timeseries.iter_mut().enumerate() {
+                let seq = i * SERIES_PER_RECORD + j;
+                ts.samples[0].timestamp_ms = start + seq as i64;
+                ts.samples[0].value = seq as f64;
+            }
+            batch.extend(records(RecordVersion::V2, "repeat", &req, i as i64));
+        }
+        c.consume_records_sync(&batch).unwrap();
+        let db = ing.get_tsdb("repeat").unwrap();
+        assert_eq!(db.db.head().num_series(), 1);
+        use mimir_tsdb::matcher::{LabelMatcher, MatchType};
+        let metric = LabelMatcher::new(MatchType::Equal, "__name__", "wide_rw2").unwrap();
+        let result = db.db.querier(start, end).select(false, &[metric]).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].samples.len(), count * SERIES_PER_RECORD);
+        for (i, sample) in result[0].samples.iter().enumerate() {
+            assert_eq!(sample.t, start + i as i64);
+            assert!(
+                matches!(sample.value, mimir_tsdb::compact::SampleValue::Float(v) if v == i as f64)
+            );
+        }
+    }
+
+    #[test]
+    fn replay_stops_at_unsplittable_record_and_returns_error_to_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ing = running_ingester(tmp.path());
+        let reg = prometheus::Registry::new();
+        let c = consumer(&ing, &reg);
+        let mut batch = Vec::new();
+        for (i, tenant) in ["before", "oversized", "after"].into_iter().enumerate() {
+            let req = cortexpb::WriteRequest {
+                timeseries: vec![series(if i == 1 {
+                    "metric_exceeding_the_tiny_codec_limit"
+                } else {
+                    "ok"
+                })],
+                ..Default::default()
+            };
+            batch.extend(records(RecordVersion::V2, tenant, &req, 41 + i as i64));
+        }
+        let limits = ReplayLimits {
+            payload_bytes: 1,
+            single_rw2_label_bytes: 24,
+            ..REPLAY_LIMITS
+        };
+        let err = c.consume_bounded(&batch, &limits).unwrap_err();
+        assert!(err.contains("offset 42"), "{err}");
+        assert_eq!(ing.get_tsdb("before").unwrap().db.head().num_series(), 1);
+        assert!(ing.get_tsdb("oversized").is_none());
+        assert!(ing.get_tsdb("after").is_none());
     }
 
     /// W2-02: dskit `tenant.TenantID` strips `:key=value` metadata from the Kafka record key.
