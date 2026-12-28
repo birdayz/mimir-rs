@@ -2330,7 +2330,12 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
 
     // 3. A repeated miss with a recent tail clamps to partition start. At the
     // exact Kafka millisecond Go retries, but a cutoff just 1 ns later keeps the end.
-    for (delta_ns, expected, lookups) in [(0, (0, -1), 2), (1, (1, 0), 1)] {
+    for (delta_ns, extra_period_ns, lookup_shift_ms, expected, lookups) in [
+        (0, 0, 0, (0, -1), 2),
+        (1, 0, 0, (1, 0), 1),
+        // Subtract before truncating to Kafka milliseconds.
+        (0, 1, -1, (0, -1), 2),
+    ] {
         let cluster = FakeKafkaCluster::start(PARTITION_ID + 1, TOPIC).await;
         let tail_ms = now_ms() - 3_600_000;
         cluster.produce_direct(
@@ -2377,7 +2382,7 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
             None,
         )
         .unwrap()
-        .with_max_replay_period(Duration::from_secs(3600));
+        .with_max_replay_period(Duration::from_secs(3600) + Duration::from_nanos(extra_period_ns));
 
         let now = UNIX_EPOCH
             + Duration::from_millis(tail_ms as u64 + 3_600_000)
@@ -2390,7 +2395,7 @@ async fn test_single_cluster_partition_reader_get_start_offset_retention_period_
         .unwrap()
         .unwrap();
         assert_eq!(offsets, expected);
-        assert_eq!(*observed.lock(), vec![tail_ms; lookups]);
+        assert_eq!(*observed.lock(), vec![tail_ms + lookup_shift_ms; lookups]);
         if delta_ns == 1 {
             assert_log("warn", "file-based offset enforcement enabled but file missing or stale, replaying from max period", "max_replay_period=1h0m0s last_consumed_offset=0 start_offset=1 consumer_group=test-group");
         }
