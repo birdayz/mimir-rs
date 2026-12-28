@@ -42,7 +42,7 @@ use tracing::{debug, info, warn};
 use super::fetcher::{
     kafka_fetch_error_from_client, FetchResult, KafkaFetchError, PartitionMetadataRefresher,
 };
-use super::kafka_client::{KafkaClient, KAFKA_OFFSET_END, KAFKA_OFFSET_START};
+use super::kafka_client::{ClientFetchPages, KafkaClient, KAFKA_OFFSET_END, KAFKA_OFFSET_START};
 use super::kgo_retry::{
     is_retriable_response_error, retry_backoff, DEFAULT_REQUEST_TIMEOUT_OVERHEAD,
 };
@@ -57,8 +57,19 @@ pub const RECHECK_PREFERRED_REPLICA_INTERVAL: Duration = Duration::from_secs(30 
 /// `current_leader`, v13 topic IDs, and v16 KIP-951 `node_endpoints`.
 const CLIENT_FETCH_MAX_VERSION: i16 = 16;
 
+/// One page queued and one consumed, with at most one final Kafka batch
+/// overshooting each page. The broker's 50 MB limit counts compressed bytes.
+pub(super) const DECODE_PAGE_BYTES: usize = 32 << 20;
+
+struct PendingFetch {
+    pages: ClientFetchPages,
+    high_watermark: i64,
+    log_start_offset: i64,
+}
+
 /// The consuming cursor of the single partition (kgo `cursor`).
 struct Cursor {
+    pending: Option<PendingFetch>,
     offset: i64,
     /// The broker fetched from (`cursor.source`): the leader or a preferred replica.
     source: i32,
@@ -274,6 +285,7 @@ impl Worker {
             return;
         };
         let mut cursor = Cursor {
+            pending: None,
             offset,
             source: -1,
             leader: -1,
@@ -402,6 +414,11 @@ impl Worker {
     }
 
     async fn fetch_once(&mut self, cursor: &mut Cursor) -> Step {
+        // The channel permit was acquired before entering fetch_once. Don't expand
+        // another page or fetch more data until the reader drains the previous one.
+        if let Some(pending) = cursor.pending.take() {
+            return self.decode_page(cursor, pending);
+        }
         if !self.update_source(cursor) {
             // No leader known yet: load metadata (kgo keeps the partition unassigned to a
             // source until metadata knows its leader).
@@ -528,25 +545,50 @@ impl Worker {
         self.unknown_id_fails = 0;
 
         let raw = rp.records.clone().unwrap_or_default();
-        let raw_non_empty = !raw.is_empty();
-        let prior_offset = cursor.offset;
-        let (records, next_offset) = if raw.is_empty() {
-            (Vec::new(), cursor.offset)
-        } else {
-            match self.client.decode_fetched_partition(raw, cursor.offset) {
-                Ok((records, next, _)) => (records, next),
-                Err(e) => {
-                    return Step::Buffer(FetchResult::error(
-                        self.partition_id,
-                        Some(KafkaFetchError::Other(format!("decode batch: {e}"))),
-                    ));
-                }
-            }
+        if raw.is_empty() {
+            return Step::Continue;
+        }
+        let pages = match ClientFetchPages::new(raw) {
+            Ok(pages) => pages,
+            Err(e) => return self.decode_error(e),
         };
+        self.decode_page(
+            cursor,
+            PendingFetch {
+                pages,
+                high_watermark: rp.high_watermark,
+                log_start_offset: rp.log_start_offset,
+            },
+        )
+    }
+
+    fn decode_error(&self, err: super::kafka_client::KafkaClientError) -> Step {
+        Step::Buffer(FetchResult::error(
+            self.partition_id,
+            Some(KafkaFetchError::Other(format!("decode batch: {err}"))),
+        ))
+    }
+
+    fn decode_page(&self, cursor: &mut Cursor, mut pending: PendingFetch) -> Step {
+        let prior_offset = cursor.offset;
+        let high_watermark = pending.high_watermark;
+        let log_start_offset = pending.log_start_offset;
+        let (records, next_offset) = match pending.pages.decode_page(
+            prior_offset,
+            self.client.kprom().map(AsRef::as_ref),
+            DECODE_PAGE_BYTES,
+        ) {
+            Ok(page) => page,
+            // Drop this response and refetch from the first undelivered offset.
+            Err(e) => return self.decode_error(e),
+        };
+        if pending.pages.has_more() {
+            cursor.pending = Some(pending);
+        }
         // Keep offset advancements even without records (e.g. only control records).
         cursor.offset = next_offset.max(cursor.offset);
         if records.is_empty() {
-            if raw_non_empty && cursor.offset <= prior_offset {
+            if cursor.pending.is_none() && cursor.offset <= prior_offset {
                 // franz-go source.go:1314-1316 (errFetchNoProgress):
                 // Broker returned batch bytes whose last offsets are all below our requested
                 // offset; back off instead of hot-spinning at 100% CPU.
@@ -558,8 +600,8 @@ impl Worker {
         Step::Buffer(FetchResult {
             partition: self.partition_id,
             records,
-            high_watermark: rp.high_watermark,
-            log_start_offset: rp.log_start_offset,
+            high_watermark,
+            log_start_offset,
             next_fetch_offset: cursor.offset,
             fetched_bytes: 0,
             err: None,
