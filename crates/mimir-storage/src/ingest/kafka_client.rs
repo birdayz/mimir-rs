@@ -4807,6 +4807,70 @@ impl KafkaClient {
     }
 }
 
+/// Rack-aware consumers have one queued fetch and one being processed. Keep
+/// the unread tail in its compressed form rather than expanding every batch
+/// into parallel decode slots before the consumer can apply backpressure.
+pub(super) struct ClientFetchPages {
+    frames: std::vec::IntoIter<V2FrameInfo>,
+    legacy: Option<Bytes>,
+}
+
+impl ClientFetchPages {
+    pub(super) fn new(raw: Bytes) -> Result<Self, KafkaClientError> {
+        let frames = split_record_batch_v2_frames(&raw)?;
+        let legacy = frames.is_none().then_some(raw);
+        Ok(Self {
+            frames: frames.unwrap_or_default().into_iter(),
+            legacy,
+        })
+    }
+
+    pub(super) fn has_more(&self) -> bool {
+        self.frames.len() != 0 || self.legacy.is_some()
+    }
+
+    pub(super) fn decode_page(
+        &mut self,
+        offset: i64,
+        kprom: Option<&KpromMetrics>,
+        budget: usize,
+    ) -> Result<(Vec<FetchedRecord>, i64), KafkaClientError> {
+        if let Some(raw) = self.legacy.take() {
+            let (records, next, _) = decode_mixed_or_legacy_batches(raw, offset, kprom)?;
+            return Ok((records, next));
+        }
+        let mut next = offset;
+        let mut records = Vec::new();
+        let mut remaining = budget;
+        for frame in self.frames.by_ref() {
+            // CRC verification and decompression are indivisible. A page may
+            // overshoot by one frame, never by the entire compressed fetch.
+            let (batch, metrics) = decode_single_batch_slice(frame.slice, offset)?;
+            if let Some(k) = kprom {
+                k.on_fetch_batch_read(metrics);
+            }
+            next = next.max(
+                frame
+                    .base_offset
+                    .saturating_add(i64::from(frame.last_offset_delta))
+                    .saturating_add(1),
+            );
+            remaining = remaining
+                .saturating_sub(metrics.uncompressed_bytes)
+                .saturating_sub(std::mem::size_of_val(batch.as_slice()));
+            if records.is_empty() {
+                records = batch;
+            } else {
+                records.extend(batch);
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        Ok((records, next))
+    }
+}
+
 struct V2FrameInfo {
     slice: Bytes,
     base_offset: i64,
@@ -6223,6 +6287,67 @@ mod tests {
             get("cortex_ingest_storage_reader_fetch_bytes_total"),
             uncompressed as f64
         );
+    }
+
+    #[test]
+    fn client_pages_bound_expanded_zstd_fetch() {
+        use crate::ingest::client_consumer::DECODE_PAGE_BYTES;
+        let record = ProduceRecord {
+            key: Some(Bytes::from_static(b"tenant")),
+            value: Some(Bytes::from(vec![42; 1 << 20])),
+            headers: Vec::new(),
+            timestamp_ms: Some(0),
+        };
+        let batch = encode_produce_batch_v2(&[record], Compression::Zstd, 0).unwrap();
+        let mut raw = BytesMut::new();
+        for offset in 0..128_i64 {
+            // Base offset is assigned by the broker, outside the CRC.
+            raw.extend_from_slice(&offset.to_be_bytes());
+            raw.extend_from_slice(&batch[8..]);
+        }
+        assert!(raw.len() < 1 << 20);
+        let mut pages = ClientFetchPages::new(raw.freeze()).unwrap();
+        let mut offset = 0;
+        while pages.has_more() {
+            let (records, next) = pages.decode_page(offset, None, DECODE_PAGE_BYTES).unwrap();
+            assert_eq!(records.len(), 32);
+            for record in records {
+                assert_eq!(record.offset, offset);
+                assert_eq!(record.value.len(), 1 << 20);
+                offset += 1;
+            }
+            assert_eq!(next, offset);
+        }
+        assert_eq!(offset, 128);
+    }
+
+    #[test]
+    fn client_pages_stop_at_frame_boundaries_before_advancing_offsets() {
+        let mut raw = BytesMut::new();
+        raw.extend_from_slice(&encode_test_batch(&[0, 1], false, Compression::Zstd));
+        raw.extend_from_slice(&encode_test_batch(&[2], true, Compression::None));
+        raw.extend_from_slice(&encode_test_batch(&[3, 4], false, Compression::Zstd));
+        let mut pages = ClientFetchPages::new(raw.freeze()).unwrap();
+        let (first, next) = pages.decode_page(1, None, 1).unwrap();
+        assert_eq!((first.len(), first[0].offset, next), (1, 1, 2));
+        assert!(pages.has_more());
+        let (control, next) = pages.decode_page(next, None, 1).unwrap();
+        assert!(control.is_empty());
+        assert_eq!(next, 3);
+        let (last, next) = pages.decode_page(next, None, 1).unwrap();
+        assert_eq!((last.len(), last[0].offset, next), (2, 3, 5));
+        assert!(!pages.has_more());
+    }
+
+    #[test]
+    fn client_pages_do_not_expand_corrupt_tail_until_demanded() {
+        let mut raw = BytesMut::from(&encode_test_batch(&[1], false, Compression::Zstd)[..]);
+        raw.extend_from_slice(&encode_test_batch(&[2], false, Compression::Zstd));
+        *raw.last_mut().unwrap() ^= 1;
+        let mut pages = ClientFetchPages::new(raw.freeze()).unwrap();
+        let (_, next) = pages.decode_page(1, None, 1).unwrap();
+        assert_eq!(next, 2);
+        assert!(pages.decode_page(next, None, 1).is_err());
     }
 
     #[test]
