@@ -232,6 +232,41 @@ const REPLAY_LIMITS: ReplayLimits = ReplayLimits {
     single_rw2_label_bytes: DEFAULT_MAX_RW2_LABEL_BYTES,
 };
 
+// These are admission budgets, not RSS limits. Allow for allocator growth,
+// scratch, WAL, the queued fetch and concurrent queries. A single record is
+// indivisible; don't turn temporary pressure into a permanent offset stall.
+fn replay_limits_for_memory(max: usize, current: usize) -> ReplayLimits {
+    let decoded_bytes = (max / 32)
+        .min(max.saturating_sub(current) / 8)
+        .clamp(1 << 20, REPLAY_LIMITS.decoded_bytes);
+    ReplayLimits {
+        decoded_bytes,
+        payload_bytes: REPLAY_LIMITS.payload_bytes.min(decoded_bytes),
+        ..REPLAY_LIMITS
+    }
+}
+
+fn replay_limits() -> ReplayLimits {
+    // Container-local cgroup v2 files also reflect in-place resizes. Read
+    // once per fetched page. Unrestricted and non-Linux hosts retain the
+    // same fixed upper budgets, not an unbounded allocation path.
+    #[cfg(target_os = "linux")]
+    {
+        let read = |path| {
+            std::fs::read_to_string(path)
+                .ok()?
+                .trim()
+                .parse::<usize>()
+                .ok()
+        };
+        if let Some(max) = read("/sys/fs/cgroup/memory.max") {
+            let current = read("/sys/fs/cgroup/memory.current").unwrap_or(0);
+            return replay_limits_for_memory(max, current);
+        }
+    }
+    REPLAY_LIMITS
+}
+
 enum BatchOutcome {
     Consumed,
     Split,
@@ -609,7 +644,9 @@ impl IngesterShardedBatchConsumer {
     }
 
     pub fn consume_records_sync(&self, records: &[FetchedRecord]) -> Result<(), String> {
-        self.consume_bounded(records, &REPLAY_LIMITS)
+        // This runs on the blocking consumer, never in the per-series loop.
+        let limits = replay_limits();
+        self.consume_bounded(records, &limits)
     }
 
     fn consume_bounded(
@@ -2537,6 +2574,16 @@ mod consumer_tests {
                     .map(|m| m.get_histogram().get_sample_count())
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn replay_budget_tracks_cgroup_size_and_headroom() {
+        let mib = 1 << 20;
+        let limits = |max, current| replay_limits_for_memory(max * mib, current * mib);
+        assert_eq!(limits(7168, 4096).decoded_bytes, 64 * mib);
+        assert_eq!(limits(192, 32).decoded_bytes, 6 * mib);
+        assert_eq!(limits(7168, 7136).decoded_bytes, 4 * mib);
+        assert_eq!(limits(192, 200).payload_bytes, mib);
     }
 
     #[test]
