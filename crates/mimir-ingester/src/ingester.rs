@@ -2455,6 +2455,15 @@ mod tests {
     #[tokio::test]
     async fn w35_ing01_run_starting_abort_keeps_ingest_reader_for_lifecycler_flush_offset_catalogue(
     ) {
+        check_ingest_reader_startup(Some(41)).await;
+    }
+
+    #[tokio::test]
+    async fn enforced_offset_on_fresh_disk_replays_from_tsdb_retention() {
+        check_ingest_reader_startup(None).await;
+    }
+
+    async fn check_ingest_reader_startup(saved_offset: Option<i64>) {
         use bytes::BufMut;
         use kafka_protocol::messages::api_versions_response::ApiVersion;
         use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
@@ -2478,11 +2487,13 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (lookup_tx, mut lookups) = tokio::sync::mpsc::unbounded_channel();
         let srv = tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else {
                     break;
                 };
+                let lookup_tx = lookup_tx.clone();
                 tokio::spawn(async move {
                     let (mut rd, mut wr) = sock.into_split();
                     loop {
@@ -2563,13 +2574,20 @@ mod tests {
                                 resp.encode(&mut out, ver).unwrap();
                             }
                             ApiKey::ListOffsets => {
-                                let _ = ListOffsetsRequest::decode(&mut buf, ver);
+                                let req = ListOffsetsRequest::decode(&mut buf, ver).unwrap();
+                                let ts = req.topics[0].partitions[0].timestamp;
                                 let mut resp = ListOffsetsResponse::default();
                                 let mut topic = ListOffsetsTopicResponse::default();
                                 topic.name = TopicName(StrBytes::from_static_str("ingest"));
                                 let mut part = ListOffsetsPartitionResponse::default();
                                 part.partition_index = 0;
-                                part.offset = 0;
+                                if ts >= 0 {
+                                    let _ = lookup_tx.send(ts);
+                                    part.timestamp = ts;
+                                    part.offset = 17;
+                                } else {
+                                    part.offset = 0;
+                                }
                                 topic.partitions.push(part);
                                 resp.topics.push(topic);
                                 resp.encode(&mut out, ver).unwrap();
@@ -2598,10 +2616,11 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        // Seed local offset file with offset 41 so start_ingest_reader initializes last_seen_offset = 41.
-        OffsetFile::new(tmp.path().join("kafka-offset.json"), 0)
-            .write(41)
-            .unwrap();
+        if let Some(offset) = saved_offset {
+            OffsetFile::new(tmp.path().join("kafka-offset.json"), 0)
+                .write(offset)
+                .unwrap();
+        }
 
         let mut ing_cfg = IngesterConfig::default();
         ing_cfg.ring.instance_id = "inst-0".to_string();
@@ -2669,6 +2688,31 @@ mod tests {
             None,
         )
         .unwrap();
+
+        if saved_offset.is_none() {
+            // Go reader_test.go: missing file uses now - TSDB retention, not the group offset.
+            let cutoff = || {
+                (std::time::SystemTime::now() - Duration::from_secs(3600))
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+            };
+            let before = cutoff();
+            let reader = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::ingest_storage::start_ingest_reader(Arc::clone(&ing)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let ts = lookups.try_recv().unwrap();
+            assert!((before..=cutoff()).contains(&ts));
+            assert_eq!(reader.last_seen_offsets().0, vec![16]);
+            reader.stop().await;
+            ing.ingest_reader.write().take();
+            srv.abort();
+            return;
+        }
 
         let ctx = ServiceContext::background();
         let ing_task = Arc::clone(&ing);
